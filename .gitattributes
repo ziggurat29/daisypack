@@ -1,0 +1,7 @@
+# Line-ending policy. The repo object store stays LF-clean.
+#
+# Everything git detects as text is normalized to LF in the repo and checked
+# out as LF on every platform, regardless of the cloner's core.autocrlf. The
+# shell scripts in particular must be LF: bash in the Docker image chokes on
+# a trailing \r.
+* text=auto eol=lf
