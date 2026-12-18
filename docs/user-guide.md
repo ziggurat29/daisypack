@@ -26,12 +26,18 @@ to use the tool.
 - Give a section a RAM load address to have it loaded at boot. There are
   examples for selecting by object file, by section name, and by attribute.
 - The libDaisy `BOOT_SRAM` script works unmodified: it loads the whole app.
+- Initialised data or code linked straight into RAM (`> RAM AT> RAM`) needs
+  no copy loop in `startup.s`: the stub puts it there. Always write the
+  `AT>`; GNU ld otherwise may give the section a flash LMA.
+- Extra `NOBITS` sections are not zeroed unless you opt in with
+  `zero = true`. Reading the report's "left to app" lines.
 
 ## 4. The app config
 
 - `profile`
 - `[defaults]`: `method` and `verify`.
-- `[sections."<name>"]`: per-section overrides.
+- `[sections."<name>"]`: per-section overrides (`method`, `verify`,
+  `zero`).
 - `[app]`: `vectors`.
 - `[reserve]`: non-volatile ranges your app writes itself, which the packer
   must keep clear.

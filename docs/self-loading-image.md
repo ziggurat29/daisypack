@@ -109,7 +109,7 @@ it already is for `.data`.
 | RAM (per the profile's memory map) | copy or decompress the payload into it |
 | non-volatile: XIP code, assets | nothing; the bytes are programmed in place. Optionally CRC-check |
 | `> X AT> Y` (e.g. `.data`, `.itcm_text`) | as above, by LMA; app startup copies LMA to VMA |
-| `NOBITS` (`.bss` and friends) | nothing; app startup zeroes it |
+| `NOBITS` (`.bss` and friends) | nothing by default; app startup zeroes it. Zero-filled if the app config opts the section in (section 3.2) |
 
 So an app linked entirely to RAM gives only RAM rows, and an ordinary XIP
 app gives none. Any mix is the same mechanism with more rows.
@@ -150,6 +150,45 @@ Two uses of the same mechanism:
 |---|---|---|
 | Whole app | a script that links everything to RAM (e.g. libDaisy's `BOOT_SRAM`), **unmodified** | synthesises an entry vector, compresses everything |
 | Partial | a normal XIP script, plus a few sections in tightly-coupled or other RAM | patches the app's reset vector, compresses those sections; the rest stays XIP |
+
+### 3.2 What the app's startup still does **[decided]**
+
+The stub makes bytes exist at each section's LMA, before the app's reset
+handler runs. So a section linked straight into RAM, with initialised
+contents and no flash copy, needs no copy loop in the app's startup:
+
+```
+.dtcm_data : { *(.dtcm_data*) } > DTCMRAM AT> DTCMRAM
+```
+
+This replaces the usual chore of adding a `_si`/`_s`/`_e` triple and a loop
+to `startup.s` for each extra initialised RAM section. Two things are left
+to the app:
+
+- **`VMA != LMA` copies.** A section whose LMA is non-volatile (e.g. `.data`
+  in an XIP link) or a different RAM address is copied by the app's startup,
+  as before. Note GNU ld's trap: a section that names only a VMA region,
+  following a section with `VMA != LMA`, inherits that offset and silently
+  gets a flash LMA. Write `AT> REGION` explicitly.
+- **Zeroing `NOBITS` sections.** C requires static objects without an
+  initialiser to start at zero, and the app's startup clears `.bss` to do
+  that. Extra `NOBITS` sections are not covered by C's rule: a toolchain
+  only knows them as names, and the app decides what they mean. Some are
+  meant to stay uninitialised: DMA buffers written before they are read,
+  large buffers whose clearing costs boot time, `.noinit` state that must
+  survive a warm reset, or memory another party owns (e.g. a bootloader's
+  hand-off block).
+
+  So zero-filling is **opt-in, per section [decided]**: `zero = true` in the
+  section's `[sections."name"]` entry gives it a method-4 row (no payload;
+  the stub writes `size` zero bytes at its address). There is no default
+  and no wildcard. `zero` is refused on a section with contents, on TLS
+  templates, in unavailable RAM, and when combined with `method`.
+
+The layout report ends with a "left to app" line for every `VMA != LMA`
+copy and every `NOBITS` section not opted in. It is information, not an
+error: `.data` and `.bss` normally appear there, and the app's startup
+handles them as it always has.
 
 ## 4. The tool: core, profiles, app config **[decided]**
 
@@ -250,6 +289,9 @@ method = "stored"       # small; not worth a decoder pass
 
 [sections.".data"]
 verify = true
+
+[sections.".dtcm_bss"]
+zero = true             # NOBITS: the stub zero-fills it (section 3.2)
 
 [app]
 vectors = "g_pfnVectors"   # symbol; default comes from the profile
@@ -449,7 +491,7 @@ Segment row:
 | `size` | u32 | bytes at `lma` once loaded |
 | `src` | u32 | absolute address of the stored payload (`== lma` for XIP) |
 | `src_size` | u32 | stored bytes |
-| `method` | u8 | 0 = in place (XIP; nothing to do), 1 = stored (copy), 2 = LZ4 block, 3 = raw deflate |
+| `method` | u8 | 0 = in place (XIP; nothing to do), 1 = stored (copy), 2 = LZ4 block, 3 = raw deflate, 4 = zero-fill (no payload) |
 | `flags` | u8 | bit 0: verify CRC at boot |
 | `reserved` | u16 | 0 |
 | `crc` | u32 | CRC-32 of the `size` bytes at `lma` after loading |
@@ -470,6 +512,7 @@ Otherwise XIP content is absent from the table.
    - method 0: nothing;
    - method 1: copy;
    - methods 2 and 3: decompress `src` into `lma`;
+   - method 4: write `size` zero bytes at `lma`;
 
    then verifies if the row is flagged.
 6. `DSB`, `ISB`. Undoes anything the stub changed that the app's startup

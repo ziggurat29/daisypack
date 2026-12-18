@@ -1,0 +1,25 @@
+# daisypack profile: Daisy Seed (STM32H750) with no bootloader.
+# The packed image lives in internal flash from 0x08000000; the stub is the
+# first thing the chip runs. QSPI is not mapped by anything. Shares the
+# memory map of daisy-seed-stock-bl. See ../NOTES.md (section 4).
+
+extends = "daisy-seed-stock-bl"
+description = "Daisy Seed, no bootloader, image in internal flash"
+stub = "daisy-seed-no-bl.elf"
+
+[memory.flash]
+available = true
+
+[memory.qspi]
+available = false
+why = "no launcher maps QSPI in this profile"
+
+[region]
+start = 0x08000000
+limit = 0x08020000
+
+# The parent defines host rules; deep-merge would inherit them, so this
+# profile overrides each key with an empty list (no host, no rules).
+[host]
+sp_reject = []
+entry_accept = []

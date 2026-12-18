@@ -1,0 +1,929 @@
+#!/usr/bin/env python3
+"""daisypack: post-link packager for self-loading firmware images.
+
+Reads a normally linked ELF32 image, classifies each loadable section by its
+load address (LMA) against a target profile's memory map, chooses a storage
+method for the sections that load into RAM, lays out the output (entry vector,
+app XIP content, stub, header, segment table, payloads) and checks it.
+
+Step 1 (this file): ELF reading, LMA derivation, profile/app config, layout,
+checks and the layout report (--dry-run / --map). Not yet: LZ4, stub rebasing,
+.daisypack.info parsing, CRCs, writing the output ELF.
+
+Stdlib only. See docs/self-loading-image.md (sections 3-5) for the design.
+"""
+
+import argparse
+import os
+import struct
+import sys
+import tomllib
+import zlib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+# ---------------------------------------------------------------------------
+# Format constants (design section 5.3). Nothing is serialised yet.
+
+FORMAT_VERSION = 1
+MAGIC = b"SLI1"
+# magic, version, header_size, app_vectors, app_reset, flags, seg_count,
+# seg_size, image_size, image_crc, table_crc
+HEADER_FMT = "<4sHHIIIHHIII"
+HEADER_SIZE = 36
+# lma, size, src, src_size, method, flags, reserved, crc
+ROW_FMT = "<IIIIBBHI"
+ROW_SIZE = 24
+ROW_FLAG_VERIFY = 1
+
+METHOD_IN_PLACE = 0
+METHOD_ZERO = 4      # fill size bytes at lma with 0; no payload
+assert struct.calcsize(HEADER_FMT) == HEADER_SIZE
+assert struct.calcsize(ROW_FMT) == ROW_SIZE
+
+DEFAULT_METHOD = "lz4"
+PLACEHOLDER_STUB_SIZE = 1024
+
+# ELF constants
+SHT_NULL, SHT_PROGBITS, SHT_SYMTAB, SHT_NOBITS = 0, 1, 2, 8
+SHF_ALLOC = 2
+SHF_TLS = 0x400
+PT_LOAD = 1
+
+
+class DaisypackError(Exception):
+    """Any user-facing failure (bad input, bad config, failed check)."""
+
+
+# ---------------------------------------------------------------------------
+# Compressors: name -> (method id, function(bytes) -> bytes)
+
+def _compress_stored(data):
+    return bytes(data)
+
+
+def _compress_deflate(data):
+    c = zlib.compressobj(9, zlib.DEFLATED, -15)
+    return c.compress(data) + c.flush()
+
+
+def _compress_lz4(data):
+    raise DaisypackError("method lz4: compressor not implemented yet")
+
+
+COMPRESSORS = {
+    "stored": (1, _compress_stored),
+    "lz4": (2, _compress_lz4),
+    "deflate": (3, _compress_deflate),
+}
+
+
+# ---------------------------------------------------------------------------
+# Small helpers
+
+def align(x, a):
+    return (x + a - 1) // a * a
+
+
+def hexa(x):
+    return "0x%08X" % x
+
+
+def num(n):
+    return f"{n:,}"
+
+
+# ---------------------------------------------------------------------------
+# ELF32 little-endian reader
+
+@dataclass
+class Section:
+    index: int
+    name: str
+    type: int
+    flags: int
+    addr: int
+    offset: int
+    size: int
+    link: int
+    info: int
+    entsize: int
+    lma: int = None  # set by loadable_sections()
+
+
+@dataclass
+class Segment:
+    type: int
+    offset: int
+    vaddr: int
+    paddr: int
+    filesz: int
+    memsz: int
+    flags: int
+
+
+@dataclass
+class Elf:
+    path: str
+    data: bytes
+    entry: int
+    segments: list
+    sections: list
+    symbols: dict  # name -> value (defined symbols only)
+
+    def section_bytes(self, sec):
+        return self.data[sec.offset:sec.offset + sec.size]
+
+
+def _unpack(fmt, data, off, what):
+    size = struct.calcsize(fmt)
+    if off < 0 or off + size > len(data):
+        raise DaisypackError(f"ELF truncated reading {what}")
+    return struct.unpack_from(fmt, data, off)
+
+
+def _cstr(data, off):
+    end = data.find(b"\0", off)
+    if off < 0 or end < 0:
+        return ""
+    return data[off:end].decode("utf-8", "replace")
+
+
+def read_elf(path):
+    path = str(path)
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError as e:
+        raise DaisypackError(f"cannot read {path}: {e.strerror or e}")
+    if len(data) < 16 or data[:4] != b"\x7fELF":
+        raise DaisypackError(f"{path}: not an ELF file")
+    if data[4] != 1:
+        raise DaisypackError(f"{path}: ELF64 is not supported (need ELF32)")
+    if data[5] != 1:
+        raise DaisypackError(f"{path}: big-endian ELF is not supported")
+    (e_type, e_machine, _ver, e_entry, e_phoff, e_shoff, _fl, _ehsize,
+     e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx) = _unpack(
+         "<HHIIIIIHHHHHH", data, 16, "ELF header")
+
+    segments = []
+    for i in range(e_phnum):
+        t, off, va, pa, fsz, msz, fl, _al = _unpack(
+            "<8I", data, e_phoff + i * e_phentsize, "program header")
+        segments.append(Segment(t, off, va, pa, fsz, msz, fl))
+
+    raw = []
+    for i in range(e_shnum):
+        raw.append(_unpack("<10I", data, e_shoff + i * e_shentsize,
+                           "section header"))
+    shstr_off = raw[e_shstrndx][4] if 0 <= e_shstrndx < len(raw) else 0
+    sections = []
+    for i, (nm, t, fl, ad, off, sz, lk, inf, _al, es) in enumerate(raw):
+        if t != SHT_NOBITS and t != SHT_NULL and off + sz > len(data):
+            raise DaisypackError(f"{path}: section {i} extends past end of file")
+        sections.append(Section(i, _cstr(data, shstr_off + nm), t, fl, ad,
+                                off, sz, lk, inf, es))
+
+    symbols = {}
+    for sec in sections:
+        if sec.type != SHT_SYMTAB:
+            continue
+        strsec = sections[sec.link] if sec.link < len(sections) else None
+        if strsec is None:
+            continue
+        for k in range(sec.size // 16):
+            nm, val, _sz, _info, _oth, shndx = _unpack(
+                "<IIIBBH", data, sec.offset + k * 16, "symbol")
+            if shndx == 0 or nm == 0:
+                continue
+            symbols.setdefault(_cstr(data, strsec.offset + nm), val)
+    return Elf(path, data, e_entry, segments, sections, symbols)
+
+
+def loadable_sections(elf):
+    """Sections that carry bytes to be loaded (ALLOC, not NOBITS, size > 0),
+    with .lma derived from the containing PT_LOAD."""
+    out = []
+    loads = [s for s in elf.segments if s.type == PT_LOAD]
+    for sec in elf.sections:
+        if not (sec.flags & SHF_ALLOC) or sec.type in (SHT_NOBITS, SHT_NULL):
+            continue
+        if sec.size == 0:
+            continue
+        for seg in loads:
+            if (seg.offset <= sec.offset and
+                    sec.offset + sec.size <= seg.offset + seg.filesz):
+                sec.lma = seg.paddr + (sec.offset - seg.offset)
+                break
+        else:
+            raise DaisypackError(
+                f"section {sec.name} (VMA {hexa(sec.addr)}, {num(sec.size)} B) "
+                f"is allocated but lies in no PT_LOAD segment")
+        out.append(sec)
+    return out
+
+
+def nobits_sections(elf):
+    """Allocated NOBITS sections of nonzero size (.bss and friends), excluding
+    TLS templates (.tbss), which occupy no memory of their own."""
+    return [s for s in elf.sections
+            if s.type == SHT_NOBITS and s.flags & SHF_ALLOC and s.size
+            and not s.flags & SHF_TLS]
+
+
+# ---------------------------------------------------------------------------
+# Profile and app config
+
+@dataclass
+class Memory:
+    name: str
+    kind: str
+    start: int
+    size: int
+    limit: int
+    available: bool = True
+    why: str = ""
+
+
+@dataclass
+class Profile:
+    name: str
+    path: Path
+    description: str
+    stub: Path
+    vectors: str
+    memory: dict
+    region_start: int
+    region_limit: int
+    sp_reject: list
+    entry_accept: list
+
+
+@dataclass
+class Reserve:
+    name: str
+    start: int
+    size: int
+
+    @property
+    def end(self):
+        return self.start + self.size
+
+
+@dataclass
+class Config:
+    path: Path
+    profile: Profile  # effective: app narrowing already applied
+    default_method: str
+    default_verify: bool
+    sections: dict    # section name -> {"method": .., "verify": ..} (subset)
+    vectors: str      # app vectors symbol, or None
+    reserves: list
+
+
+def _read_toml(path):
+    try:
+        with open(path, "rb") as f:
+            return tomllib.load(f)
+    except OSError as e:
+        raise DaisypackError(f"cannot read {path}: {e.strerror or e}")
+    except tomllib.TOMLDecodeError as e:
+        raise DaisypackError(f"{path}: TOML syntax error: {e}")
+
+
+def _check_keys(table, allowed, where):
+    if not isinstance(table, dict):
+        raise DaisypackError(f"{where}: expected a table")
+    for k in table:
+        if k not in allowed:
+            raise DaisypackError(f"{where}: unknown key '{k}'")
+
+
+def _is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _deep_merge(base, over):
+    out = dict(base)
+    for k, v in over.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def default_profile_dirs(extra=()):
+    """Search order: explicit dirs, $DAISYPACK_PROFILES, <tool dir>/profiles."""
+    dirs = [Path(d) for d in extra]
+    env = os.environ.get("DAISYPACK_PROFILES", "")
+    dirs += [Path(d) for d in env.split(os.pathsep) if d]
+    dirs.append(Path(__file__).resolve().parent / "profiles")
+    return dirs
+
+
+def _find_profile(name, dirs):
+    for d in dirs:
+        p = Path(d) / (name + ".toml")
+        if p.is_file():
+            return p
+    searched = ", ".join(str(d) for d in dirs) or "(none)"
+    raise DaisypackError(f"profile '{name}' not found; searched: {searched}")
+
+
+_PROFILE_KEYS = {"description", "stub", "vectors", "extends", "memory",
+                 "region", "host"}
+_MEMORY_KEYS = {"kind", "start", "size", "limit", "available", "why"}
+
+
+def _load_profile_dict(path, dirs, stack):
+    path = Path(path).resolve()
+    if path in stack:
+        chain = " -> ".join(p.stem for p in stack + [path])
+        raise DaisypackError(f"profile extends cycle: {chain}")
+    d = _read_toml(path)
+    where = str(path)
+    _check_keys(d, _PROFILE_KEYS, where)
+    for tbl, keys in (("region", {"start", "limit"}),
+                      ("host", {"sp_reject", "entry_accept"})):
+        if tbl in d:
+            _check_keys(d[tbl], keys, f"{where} [{tbl}]")
+    for mname, m in d.get("memory", {}).items():
+        _check_keys(m, _MEMORY_KEYS, f"{where} [memory.{mname}]")
+    if "stub" in d:
+        d["stub"] = str((path.parent / d["stub"]).resolve())
+    parent_name = d.pop("extends", None)
+    if parent_name is None:
+        return d
+    parent_path = _find_profile(parent_name, [path.parent] + list(dirs))
+    parent = _load_profile_dict(parent_path, dirs, stack + [path])
+    return _deep_merge(parent, d)
+
+
+def _ranges(v, where):
+    out = []
+    if not isinstance(v, list):
+        raise DaisypackError(f"{where}: expected a list of [lo, hi] pairs")
+    for r in v:
+        if (not isinstance(r, list) or len(r) != 2 or
+                not all(_is_int(x) for x in r) or r[0] >= r[1]):
+            raise DaisypackError(f"{where}: bad range {r!r} (want [lo, hi], lo < hi)")
+        out.append((r[0], r[1]))
+    return out
+
+
+def _build_profile(d, name, path):
+    where = f"profile {name}"
+    for req in ("stub", "memory", "region"):
+        if req not in d:
+            raise DaisypackError(f"{where}: missing '{req}'")
+    memory = {}
+    for mname, m in d["memory"].items():
+        mw = f"{where} [memory.{mname}]"
+        if m.get("kind") not in ("ram", "nv"):
+            raise DaisypackError(f"{mw}: kind must be \"ram\" or \"nv\"")
+        if not _is_int(m.get("start")) or not _is_int(m.get("size")) or m["size"] <= 0:
+            raise DaisypackError(f"{mw}: start and size must be integers (size > 0)")
+        limit = m.get("limit", m["start"] + m["size"])
+        if not _is_int(limit) or not (m["start"] < limit <= m["start"] + m["size"]):
+            raise DaisypackError(f"{mw}: limit must be in (start, start+size]")
+        memory[mname] = Memory(mname, m["kind"], m["start"], m["size"], limit,
+                               bool(m.get("available", True)), m.get("why", ""))
+    r = d["region"]
+    if not (_is_int(r.get("start")) and _is_int(r.get("limit")) and
+            r["start"] < r["limit"]):
+        raise DaisypackError(f"{where} [region]: need integer start < limit")
+    host = d.get("host", {})
+    return Profile(name, path, d.get("description", ""), Path(d["stub"]),
+                   d.get("vectors"), memory, r["start"], r["limit"],
+                   _ranges(host.get("sp_reject", []), f"{where} host.sp_reject"),
+                   _ranges(host.get("entry_accept", []), f"{where} host.entry_accept"))
+
+
+_APP_KEYS = {"profile", "defaults", "sections", "app", "reserve", "region",
+             "memory"}
+
+
+def _check_method(m, where):
+    if not isinstance(m, str) or m not in COMPRESSORS:
+        raise DaisypackError(
+            f"{where}: unknown method {m!r} (known: {', '.join(COMPRESSORS)})")
+
+
+def _check_bool(v, where):
+    if not isinstance(v, bool):
+        raise DaisypackError(f"{where}: expected true or false")
+
+
+def load_config(app_toml, profile_dirs=()):
+    app_toml = Path(app_toml)
+    d = _read_toml(app_toml)
+    where = str(app_toml)
+    _check_keys(d, _APP_KEYS, where)
+    if "profile" not in d:
+        raise DaisypackError(f"{where}: missing 'profile'")
+
+    dirs = default_profile_dirs(profile_dirs)
+    pname = d["profile"]
+    if pname.endswith(".toml"):
+        ppath = (app_toml.parent / pname).resolve()
+        if not ppath.is_file():
+            raise DaisypackError(f"profile file {ppath} not found")
+    else:
+        ppath = _find_profile(pname, dirs)
+    prof = _build_profile(_load_profile_dict(ppath, dirs, []), ppath.stem, ppath)
+
+    _check_keys(d.get("defaults", {}), {"method", "verify"}, f"{where} [defaults]")
+    defaults = d.get("defaults", {})
+    method = defaults.get("method", DEFAULT_METHOD)
+    _check_method(method, f"{where} [defaults] method")
+    verify = defaults.get("verify", False)
+    _check_bool(verify, f"{where} [defaults] verify")
+
+    sections = {}
+    for sname, s in d.get("sections", {}).items():
+        sw = f'{where} [sections."{sname}"]'
+        _check_keys(s, {"method", "verify", "zero"}, sw)
+        if "method" in s:
+            _check_method(s["method"], sw + " method")
+        if "verify" in s:
+            _check_bool(s["verify"], sw + " verify")
+        if "zero" in s:
+            _check_bool(s["zero"], sw + " zero")
+            if s["zero"] and "method" in s:
+                raise DaisypackError(f"{sw}: 'zero' and 'method' are exclusive "
+                                     f"(a zero-filled section has no payload)")
+        sections[sname] = dict(s)
+
+    _check_keys(d.get("app", {}), {"vectors"}, f"{where} [app]")
+    vectors = d.get("app", {}).get("vectors", prof.vectors)
+
+    reserves = []
+    for rname, r in d.get("reserve", {}).items():
+        rw = f"{where} [reserve.{rname}]"
+        _check_keys(r, {"start", "size"}, rw)
+        if not (_is_int(r.get("start")) and _is_int(r.get("size")) and r["size"] > 0):
+            raise DaisypackError(f"{rw}: need integer start and size > 0")
+        reserves.append(Reserve(rname, r["start"], r["size"]))
+
+    _check_keys(d.get("region", {}), {"limit"}, f"{where} [region]")
+    if "limit" in d.get("region", {}):
+        lim = d["region"]["limit"]
+        if not _is_int(lim) or lim <= prof.region_start:
+            raise DaisypackError(f"{where} [region] limit must be > region start "
+                                 f"{hexa(prof.region_start)}")
+        if lim > prof.region_limit:
+            raise DaisypackError(
+                f"{where} [region] limit {hexa(lim)} widens the profile's "
+                f"{hexa(prof.region_limit)}; app configs may only narrow")
+        prof.region_limit = lim
+
+    for mname, m in d.get("memory", {}).items():
+        mw = f"{where} [memory.{mname}]"
+        _check_keys(m, {"limit"}, mw)
+        if mname not in prof.memory:
+            raise DaisypackError(f"{mw}: profile {prof.name} has no memory range "
+                                 f"'{mname}'")
+        mem = prof.memory[mname]
+        lim = m.get("limit")
+        if not _is_int(lim) or lim <= mem.start:
+            raise DaisypackError(f"{mw}: limit must be an integer > {hexa(mem.start)}")
+        if lim > mem.limit:
+            raise DaisypackError(f"{mw}: limit {hexa(lim)} widens the profile's "
+                                 f"{hexa(mem.limit)}; app configs may only narrow")
+        mem.limit = lim
+
+    return Config(app_toml, prof, method, verify, sections, vectors, reserves)
+
+
+# ---------------------------------------------------------------------------
+# Stub
+
+@dataclass
+class StubInfo:
+    path: Path
+    present: bool
+    size: int
+    entry_off: int = 0
+    warnings: list = field(default_factory=list)
+
+
+def load_stub(profile, dry_run):
+    path = profile.stub
+    if not path.is_file():
+        if not dry_run:
+            raise DaisypackError(f"stub {path} not found (not built?)")
+        return StubInfo(path, False, PLACEHOLDER_STUB_SIZE)
+    elf = read_elf(path)
+    loads = [s for s in elf.segments if s.type == PT_LOAD and s.filesz]
+    if not loads:
+        raise DaisypackError(f"stub {path}: no loadable bytes")
+    warns = []
+    base = min(s.vaddr for s in loads)
+    size = max(s.vaddr + s.filesz for s in loads) - base
+    if base != 0:
+        warns.append(f"stub is linked at {hexa(base)}, expected 0")
+    for sym in ("daisypack_entry", "daisypack_end"):
+        if sym not in elf.symbols:
+            warns.append(f"stub lacks symbol {sym}")
+    entry_off = elf.symbols.get("daisypack_entry", base) & ~1
+    return StubInfo(path, True, size, entry_off - base, warns)
+
+
+# ---------------------------------------------------------------------------
+# Planning
+
+@dataclass
+class Row:
+    lma: int
+    size: int
+    method: str
+    verify: bool
+    names: list
+    src: int = 0
+    src_size: int = 0
+    payload: bytes = None
+
+    @property
+    def method_id(self):
+        if self.method == "xip":
+            return METHOD_IN_PLACE
+        if self.method == "zero":
+            return METHOD_ZERO
+        return COMPRESSORS[self.method][0]
+
+
+@dataclass
+class Layout:
+    profile: Profile
+    region_start: int
+    region_limit: int
+    vector_kind: str     # "synthesised" or "patched"
+    vector_addr: int
+    vector_words: tuple  # (word0 or None, word1)
+    vector_note: str
+    app_vectors: int
+    app_reset: int
+    xip_runs: list       # (start, end, [names])
+    stub: StubInfo
+    stub_start: int
+    stub_end: int
+    header_addr: int
+    table_addr: int
+    rows: list
+    image_end: int
+    reserves: list       # (Reserve)
+    host_lines: list
+    warnings: list
+    startup: list = field(default_factory=list)  # (section, text): app's duty
+
+    @property
+    def image_size(self):
+        return self.image_end - self.region_start
+
+
+def _find_range(prof, lo, hi):
+    for m in prof.memory.values():
+        if m.start <= lo and hi <= m.limit:
+            return m
+    return None
+
+
+def _in_ranges(x, ranges):
+    return any(lo <= x < hi for lo, hi in ranges)
+
+
+def plan(elf, config, stub):
+    prof = config.profile
+    secs = loadable_sections(elf)
+    names = {s.name for s in elf.sections}
+    for sname in config.sections:
+        if sname not in names:
+            raise DaisypackError(f'config [sections."{sname}"]: no such section in '
+                                 f'{elf.path}')
+
+    xip = []       # sections stored in place
+    ram_secs = []  # sections that become payload rows
+    for sec in secs:
+        lo, hi = sec.lma, sec.lma + sec.size
+        rng = _find_range(prof, lo, hi)
+        if rng is None:
+            hint = ""
+            for m in prof.memory.values():
+                if m.start <= lo < m.start + m.size and hi > m.limit:
+                    hint = f" (beyond the usable limit {hexa(m.limit)} of {m.name})"
+            raise DaisypackError(
+                f"section {sec.name}: load range {hexa(lo)} .. {hexa(hi)} is "
+                f"not inside any usable range of profile {prof.name}{hint}")
+        if not rng.available:
+            raise DaisypackError(
+                f"section {sec.name}: load range {hexa(lo)} .. {hexa(hi)} is in "
+                f"{rng.name}, which is unavailable in profile {prof.name}"
+                + (f": {rng.why}" if rng.why else ""))
+        scfg = config.sections.get(sec.name, {})
+        if rng.kind == "nv":
+            if lo < prof.region_start or hi > prof.region_limit:
+                raise DaisypackError(
+                    f"section {sec.name}: XIP range {hexa(lo)} .. {hexa(hi)} is "
+                    f"outside the output region {hexa(prof.region_start)} .. "
+                    f"{hexa(prof.region_limit)}")
+            if "method" in scfg:
+                raise DaisypackError(
+                    f"section {sec.name}: XIP sections are never compressed; "
+                    f"remove 'method' from its [sections] entry")
+            xip.append(sec)
+        else:
+            ram_secs.append(sec)
+
+    # Zero-fill rows: NOBITS sections the app config names with zero = true.
+    # Opt-in only: C zero-initialises .bss, but sections outside it are the
+    # app's own business (e.g. buffers deliberately left uninitialised, or
+    # state meant to survive a warm reset). Their "LMA" is the VMA.
+    nobits = {s.name: s for s in nobits_sections(elf)}
+    zero_secs = []
+    for sname, scfg in config.sections.items():
+        if not scfg.get("zero"):
+            continue
+        sec = nobits.get(sname)
+        if sec is None:
+            raise DaisypackError(
+                f"section {sname}: 'zero = true' applies only to allocated "
+                f"NOBITS sections (.bss-like); this one has contents or is TLS")
+        lo, hi = sec.addr, sec.addr + sec.size
+        rng = _find_range(prof, lo, hi)
+        if rng is None or rng.kind != "ram":
+            raise DaisypackError(
+                f"section {sname}: zero range {hexa(lo)} .. {hexa(hi)} is not "
+                f"inside any usable RAM range of profile {prof.name}")
+        if not rng.available:
+            raise DaisypackError(
+                f"section {sname}: zero range {hexa(lo)} .. {hexa(hi)} is in "
+                f"{rng.name}, which is unavailable in profile {prof.name}"
+                + (f": {rng.why}" if rng.why else ""))
+        sec.lma = sec.addr
+        zero_secs.append(sec)
+
+    # Payload rows: sort, check overlap, merge adjacent same-method rows.
+    items = []
+    for sec in sorted(ram_secs + zero_secs, key=lambda s: s.lma):
+        scfg = config.sections.get(sec.name, {})
+        method = ("zero" if scfg.get("zero")
+                  else scfg.get("method", config.default_method))
+        items.append((sec, method, scfg.get("verify", config.default_verify)))
+    rows = []
+    prev = None
+    for sec, method, verify in items:
+        if prev is not None and sec.lma < prev[0].lma + prev[0].size:
+            raise DaisypackError(f"sections {prev[0].name} and {sec.name} overlap "
+                                 f"at load address {hexa(sec.lma)}")
+        prev = (sec, method, verify)
+        last = rows[-1] if rows else None
+        if (last is not None and last.lma + last.size == sec.lma and
+                last.method == method and last.verify == verify):
+            last.size += sec.size
+            last.names.append(sec.name)
+            if method != "zero":
+                last.payload += elf.section_bytes(sec)
+        else:
+            data = b"" if method == "zero" else bytes(elf.section_bytes(sec))
+            rows.append(Row(sec.lma, sec.size, method, verify, [sec.name], 0, 0,
+                            data))
+
+    # Verify-only rows for XIP sections (explicit per-section verify only;
+    # [defaults] verify applies to RAM rows).
+    for sec in xip:
+        if config.sections.get(sec.name, {}).get("verify"):
+            rows.append(Row(sec.lma, sec.size, "xip", True, [sec.name], sec.lma,
+                            sec.size))
+    rows.sort(key=lambda r: r.lma)
+
+    # Entry vector (design 5.1).
+    vsym = config.vectors
+    if not vsym:
+        raise DaisypackError("no app vectors symbol: set [app] vectors or the "
+                             "profile's 'vectors'")
+    if vsym not in elf.symbols:
+        raise DaisypackError(f"app vectors symbol '{vsym}' not found in "
+                             f"{elf.path}'s symbol table")
+    app_vectors = elf.symbols[vsym]
+    vsec = next((s for s in secs if s.addr <= app_vectors and
+                 app_vectors + 8 <= s.addr + s.size), None)
+    if vsec is None:
+        raise DaisypackError(f"app vectors symbol '{vsym}' ({hexa(app_vectors)}) "
+                             f"is not inside any loadable section")
+    if vsec.lma != vsec.addr:
+        raise DaisypackError(
+            f"app vector table must have VMA == LMA, but section {vsec.name} "
+            f"has VMA {hexa(vsec.addr)} and LMA {hexa(vsec.lma)}")
+    voff = vsec.offset + (app_vectors - vsec.addr)
+    app_sp, app_reset = struct.unpack_from("<II", elf.data, voff)
+
+    rs = prof.region_start
+    covers = any(s.lma <= rs < s.lma + s.size for s in xip)
+    warnings = list(stub.warnings)
+    stub_entry_rel = stub.entry_off
+    if not covers:
+        if any(s.lma < rs + 8 for s in xip):
+            raise DaisypackError("app XIP content overlaps the synthesised "
+                                 f"entry vector at {hexa(rs)}")
+        kind, vend = "synthesised", rs + 8
+        why = "stub not built" if not stub.present else "stub scratch not read yet"
+        note = f"synthesised: sp <unknown: {why}>, entry stub"
+        word0 = None
+    elif app_vectors == rs:
+        kind, vend = "patched", rs + 8
+        word0 = app_sp
+        note = "patched: app vector table, word 1 -> stub"
+    else:
+        raise DaisypackError(
+            f"output region base {hexa(rs)} holds app content, but it is not "
+            f"the app vector table ({vsym} is at {hexa(app_vectors)})")
+
+    # What the app's own startup still has to do: the stub only makes bytes
+    # exist at LMAs (and zero-fills sections opted in), so any VMA != LMA
+    # copy, and any NOBITS section not opted in, is left to the app.
+    zeroed = {s.name for s in zero_secs}
+    startup = []
+    for sec in sorted(secs + list(nobits.values()), key=lambda s: s.addr):
+        if sec.type == SHT_NOBITS:
+            if sec.name not in zeroed:
+                startup.append((sec.name, f"nobits {hexa(sec.addr)} .. "
+                                f"{hexa(sec.addr + sec.size)}  {num(sec.size)} B   "
+                                f"not zeroed by the stub"))
+        elif sec.lma != sec.addr:
+            startup.append((sec.name, f"copy {hexa(sec.lma)} -> {hexa(sec.addr)}  "
+                            f"{num(sec.size)} B   (VMA != LMA)"))
+
+    # Compress last, so every cheap config/input check above fails first.
+    for row in rows:
+        if row.method in ("xip", "zero"):
+            continue
+        row.payload = COMPRESSORS[row.method][1](row.payload)
+        row.src_size = len(row.payload)
+
+    # XIP runs, for the report.
+    runs = []
+    for sec in sorted(xip, key=lambda s: s.lma):
+        if runs and runs[-1][1] == sec.lma:
+            runs[-1][1] = sec.lma + sec.size
+            runs[-1][2].append(sec.name)
+        else:
+            runs.append([sec.lma, sec.lma + sec.size, [sec.name]])
+    xip_end = max((r[1] for r in runs), default=rs)
+    cursor = max(vend if kind == "synthesised" else rs, xip_end)
+
+    stub_start = align(cursor, 8)
+    stub_end = stub_start + stub.size
+    header_addr = align(stub_end, 4)
+    table_addr = header_addr + HEADER_SIZE
+    pos = table_addr + ROW_SIZE * len(rows)
+    for row in rows:
+        if row.method in ("xip", "zero"):
+            continue
+        pos = align(pos, 4)
+        row.src = pos
+        pos += row.src_size
+    image_end = pos
+    if image_end > prof.region_limit:
+        raise DaisypackError(
+            f"image end {hexa(image_end)} exceeds region limit "
+            f"{hexa(prof.region_limit)} by {num(image_end - prof.region_limit)} B")
+
+    for r in config.reserves:
+        if r.start < image_end and rs < r.end:
+            raise DaisypackError(
+                f"reserve '{r.name}' {hexa(r.start)} .. {hexa(r.end)} intersects "
+                f"the image {hexa(rs)} .. {hexa(image_end)}")
+
+    # Host acceptance rules.
+    entry = (stub_start + stub_entry_rel) | 1
+    host = []
+    if not prof.sp_reject and not prof.entry_accept:
+        host.append("no acceptance rules in this profile")
+    else:
+        if prof.entry_accept:
+            if not _in_ranges(entry & ~1, prof.entry_accept):
+                raise DaisypackError(f"host rules: entry {hexa(entry)} is not in "
+                                     f"any accepted range")
+            host.append(f"entry {hexa(entry)} accepted")
+        else:
+            host.append("entry unchecked (no rule)")
+        if word0 is None:
+            host.append("sp unchecked (stub scratch top unknown in step 1)")
+        elif prof.sp_reject:
+            if _in_ranges(word0, prof.sp_reject):
+                raise DaisypackError(f"host rules: initial SP {hexa(word0)} is in a "
+                                     f"rejected range")
+            host.append(f"sp {hexa(word0)} accepted")
+        else:
+            host.append("sp unchecked (no rule)")
+
+    return Layout(prof, rs, prof.region_limit, kind, rs, (word0, entry), note,
+                  app_vectors, app_reset, [tuple(r) for r in runs], stub,
+                  stub_start, stub_end, header_addr, table_addr, rows, image_end,
+                  config.reserves, host, warnings, startup)
+
+
+# ---------------------------------------------------------------------------
+# Report
+
+def format_report(lay):
+    prof = lay.profile
+    out = []
+    out.append(f"region     {hexa(lay.region_start)} .. {hexa(lay.region_limit)}"
+               f"   (profile {prof.name})")
+    out.append(f"vector     {hexa(lay.vector_addr)} .. {hexa(lay.vector_addr + 8)}"
+               f"   {lay.vector_note}")
+    for start, end, names in lay.xip_runs:
+        out.append(f"app XIP    {hexa(start)} .. {hexa(end)}   {' '.join(names)}")
+    st = lay.stub
+    if st.present:
+        sdesc = f"{st.path.name} ({num(st.size)} B)"
+    else:
+        sdesc = (f"(not built: {st.path}; assumed {num(st.size)} B; "
+                 f"scratch and methods unchecked)")
+    out.append(f"stub       {hexa(lay.stub_start)} .. {hexa(lay.stub_end)}   {sdesc}")
+    nverify = sum(1 for r in lay.rows if r.method == "xip")
+    extra = f" ({nverify} verify-only)" if nverify else ""
+    out.append(f"header     {hexa(lay.header_addr)} .. {hexa(lay.table_addr + ROW_SIZE * len(lay.rows))}"
+               f"   {len(lay.rows)} row{'s' if len(lay.rows) != 1 else ''}{extra}")
+    for r in lay.rows:
+        if r.method in ("xip", "zero"):
+            continue
+        out.append(f"payload    {hexa(r.src)} .. {hexa(r.src + r.src_size)}   "
+                   f"{' '.join(r.names)} -> {hexa(r.lma)} {r.method} "
+                   f"{num(r.size)} -> {num(r.src_size)}")
+    for r in lay.rows:
+        if r.method == "zero":
+            out.append(f"zero       {hexa(r.lma)} .. {hexa(r.lma + r.size)}   "
+                       f"{' '.join(r.names)}  {num(r.size)} B (stub zero-fills)")
+    total = lay.region_limit - lay.region_start
+    out.append(f"end        {hexa(lay.image_end)}   used {num(lay.image_size)} / "
+               f"{num(total)}   slack {num(lay.region_limit - lay.image_end)}")
+    for r in lay.reserves:
+        out.append(f"reserved   {r.name} {hexa(r.start)} .. {hexa(r.end)}   clear")
+    out.append("host       " + "; ".join(lay.host_lines))
+    if lay.startup:
+        w = max(len(n) for n, _ in lay.startup)
+        for name, text in lay.startup:
+            out.append(f"left to app {name:<{w}}  {text}")
+    for w in lay.warnings:
+        out.append(f"warning    {w}")
+    return "\n".join(out) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# CLI
+
+def cmd_pack(args):
+    config = load_config(args.config, args.profile_dir)
+    elf = read_elf(args.input)
+    stub = load_stub(config.profile, args.dry_run)
+    lay = plan(elf, config, stub)
+    report = format_report(lay)
+    sys.stdout.write(report)
+    if args.map:
+        try:
+            with open(args.map, "w", newline="\n", encoding="utf-8") as f:
+                f.write(report)
+        except OSError as e:
+            raise DaisypackError(f"cannot write {args.map}: {e.strerror or e}")
+    if args.dry_run:
+        return 0
+    raise DaisypackError("output ELF writing not implemented yet")
+
+
+def cmd_info(args):
+    raise DaisypackError("info: not implemented yet")
+
+
+def build_parser():
+    ap = argparse.ArgumentParser(prog="daisypack", description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("pack", help="pack an ELF")
+    p.add_argument("input", metavar="IN.elf")
+    p.add_argument("-c", "--config", required=True, metavar="APP.toml")
+    p.add_argument("-o", "--output", metavar="OUT.elf")
+    p.add_argument("--dry-run", action="store_true",
+                   help="print the layout only; write nothing")
+    p.add_argument("--map", metavar="FILE", help="also write the layout report")
+    p.add_argument("--profile-dir", action="append", default=[], metavar="DIR",
+                   help="extra profile search directory (repeatable)")
+    p.set_defaults(func=cmd_pack)
+    i = sub.add_parser("info", help="describe a stub or packed image")
+    i.add_argument("file")
+    i.set_defaults(func=cmd_info)
+    return ap
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    try:
+        return args.func(args)
+    except DaisypackError as e:
+        print(f"daisypack: error: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

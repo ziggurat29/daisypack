@@ -81,6 +81,7 @@ The stub does not need any of them.
 | 1 | stored | raw bytes |
 | 2 | LZ4 | LZ4 block format, no frame and no size prefix |
 | 3 | deflate | raw deflate (RFC 1951), no zlib or gzip wrapper |
+| 4 | zero-fill | none: `src` and `src_size` are 0; write `size` zero bytes at `lma` |
 
 ## 5. CRC
 
