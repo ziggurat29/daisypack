@@ -106,7 +106,55 @@ def test_all_ram_synthesised_vector(tmp_path):
     assert r.src == lay.table_addr + dp.ROW_SIZE
     assert lay.image_end == r.src + r.src_size
     rep = dp.format_report(lay)
-    assert "not built" in rep and "synthesised" in rep and "sp unchecked" in rep
+    assert "not built" in rep and "synthesised" in rep
+    assert lay.vector_words[0] == 0x20020000          # scratch top = stub SP
+    assert "sp 0x20020000 accepted" in rep
+
+
+# ---- stub scratch (top of the profile's [scratch] memory; estimated sizes)
+
+def test_scratch_reported_lz4(tmp_path):
+    lay, _ = make(tmp_path, ramapp_secs(), SYMS)      # default lz4
+    sc = lay.scratch
+    assert (sc.start, sc.end, sc.memory) == (0x20020000 - 256, 0x20020000, "dtcm")
+    assert sc.work == 0 and sc.estimated
+    rep = dp.format_report(lay)
+    assert "scratch    0x2001FF00 .. 0x20020000   top of dtcm, 256 B" in rep
+    assert "no decoder work area" in rep and "estimate" in rep
+
+
+def test_scratch_grows_for_deflate(tmp_path):
+    lay, _ = make(tmp_path, ramapp_secs(), SYMS, '[defaults]\nmethod = "deflate"')
+    sc = lay.scratch
+    assert sc.size == 256 + 2048 and sc.work_method == "deflate"
+    assert "deflate work 2,048 B" in dp.format_report(lay)
+
+
+def test_scratch_shares_bss_and_copy_dest(tmp_path):
+    secs = ramapp_secs() + [
+        Sec(".data", 0x2001FF80, b"\x33" * 0x20, lma=AXI + 0x400),
+        Sec(".bss", 0x2001FFA0, nobits=0x60)]
+    lay, _ = make(tmp_path, secs, SYMS)
+    assert [n for n, _ in lay.scratch.shares] == [".bss", ".data"]
+    assert "shares .bss (app startup re-creates it" in dp.format_report(lay)
+
+
+def test_scratch_overlapping_row_rejected(tmp_path):
+    secs = ramapp_secs() + [Sec(".dtcm_data", 0x2001FFC0, b"\x44" * 0x40)]
+    with pytest.raises(dp.DaisypackError, match="overwrite what it loads"):
+        make(tmp_path, secs, SYMS)
+
+
+def test_scratch_overlapping_noinit_rejected(tmp_path):
+    secs = ramapp_secs() + [Sec(".noinit", 0x2001FFC0, nobits=0x40)]
+    with pytest.raises(dp.DaisypackError, match="survive into the app"):
+        make(tmp_path, secs, SYMS)
+
+
+def test_scratch_zeroed_nobits_is_a_row_so_rejected(tmp_path):
+    secs = ramapp_secs() + [Sec(".noinit", 0x2001FFC0, nobits=0x40)]
+    with pytest.raises(dp.DaisypackError, match="overwrite what it loads"):
+        make(tmp_path, secs, SYMS, '[sections.".noinit"]\nzero = true')
 
 
 def test_xip_patched(tmp_path):

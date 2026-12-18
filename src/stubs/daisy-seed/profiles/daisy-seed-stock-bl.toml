@@ -61,6 +61,13 @@ size = 0x800000
 # Provisional 4 KiB tail kept clear (ES0392 2.7.5); size is [open], see NOTES.md section 6.
 limit = 0x907FF000
 
+# The stub's stack and decoder work area go at the top of this RAM range.
+# The packer refuses an app whose rows (or surviving NOBITS sections) land
+# there; the app's own stack/.bss may share it (the stub is done first).
+[scratch]
+memory = "dtcm"
+place = "top"
+
 [region]
 start = 0x90040000
 limit = 0x907FF000

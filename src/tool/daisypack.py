@@ -44,6 +44,15 @@ assert struct.calcsize(ROW_FMT) == ROW_SIZE
 DEFAULT_METHOD = "lz4"
 PLACEHOLDER_STUB_SIZE = 1024
 
+# Stub scratch estimate, used until the stub's .daisypack.info is read
+# (step 4): a stack, plus the largest work area among the methods in use.
+SCRATCH_STACK_ESTIMATE = 256
+SCRATCH_WORK_ESTIMATE = {"stored": 0, "lz4": 0, "deflate": 2048, "zero": 0,
+                         "xip": 0}
+# NOBITS sections the app's own startup re-creates, so the stub's scratch
+# may share them (it is finished before the app's startup runs).
+SCRATCH_SHAREABLE = {".bss", "._user_heap_stack", ".heap", ".stack"}
+
 # ELF constants
 SHT_NULL, SHT_PROGBITS, SHT_SYMTAB, SHT_NOBITS = 0, 1, 2, 8
 SHF_ALLOC = 2
@@ -462,6 +471,7 @@ class Profile:
     region_limit: int
     sp_reject: list
     entry_accept: list
+    scratch_memory: str = None   # RAM range whose top holds the stub's scratch
 
 
 @dataclass
@@ -537,7 +547,7 @@ def _find_profile(name, dirs):
 
 
 _PROFILE_KEYS = {"description", "stub", "vectors", "extends", "memory",
-                 "region", "host"}
+                 "region", "host", "scratch"}
 _MEMORY_KEYS = {"kind", "start", "size", "limit", "available", "why"}
 
 
@@ -550,7 +560,8 @@ def _load_profile_dict(path, dirs, stack):
     where = str(path)
     _check_keys(d, _PROFILE_KEYS, where)
     for tbl, keys in (("region", {"start", "limit"}),
-                      ("host", {"sp_reject", "entry_accept"})):
+                      ("host", {"sp_reject", "entry_accept"}),
+                      ("scratch", {"memory", "place"})):
         if tbl in d:
             _check_keys(d[tbl], keys, f"{where} [{tbl}]")
     for mname, m in d.get("memory", {}).items():
@@ -599,10 +610,21 @@ def _build_profile(d, name, path):
             r["start"] < r["limit"]):
         raise DaisypackError(f"{where} [region]: need integer start < limit")
     host = d.get("host", {})
+    scratch_mem = None
+    if "scratch" in d:
+        sc = d["scratch"]
+        scratch_mem = sc.get("memory")
+        if scratch_mem not in memory or memory[scratch_mem].kind != "ram":
+            raise DaisypackError(f"{where} [scratch]: memory must name a RAM range "
+                                 f"of this profile")
+        if sc.get("place", "top") != "top":
+            raise DaisypackError(f"{where} [scratch]: place must be \"top\" "
+                                 f"(the only placement so far)")
     return Profile(name, path, d.get("description", ""), Path(d["stub"]),
                    d.get("vectors"), memory, r["start"], r["limit"],
                    _ranges(host.get("sp_reject", []), f"{where} host.sp_reject"),
-                   _ranges(host.get("entry_accept", []), f"{where} host.entry_accept"))
+                   _ranges(host.get("entry_accept", []), f"{where} host.entry_accept"),
+                   scratch_mem)
 
 
 _APP_KEYS = {"profile", "defaults", "sections", "app", "reserve", "region",
@@ -781,6 +803,7 @@ class Layout:
     host_lines: list
     warnings: list
     startup: list = field(default_factory=list)  # (section, text): app's duty
+    scratch: "Scratch" = None
 
     @property
     def image_size(self):
@@ -796,6 +819,79 @@ def _find_range(prof, lo, hi):
 
 def _in_ranges(x, ranges):
     return any(lo <= x < hi for lo, hi in ranges)
+
+
+@dataclass
+class Scratch:
+    start: int
+    end: int             # also the stub's initial SP
+    memory: str
+    stack: int
+    work: int
+    work_method: str     # the method that sets the work area ("" if none)
+    estimated: bool      # True until the stub's .daisypack.info is read
+    shares: list         # (name, why) app areas the scratch overlaps, harmlessly
+
+    @property
+    def size(self):
+        return self.end - self.start
+
+
+def _place_scratch(prof, stub, rows, secs, nobits, zero_secs):
+    """Place the stub's scratch at the top of the profile's scratch memory.
+
+    The stub is finished before the app's startup runs, so the scratch may
+    share RAM the app re-creates for itself (its stack, heap, .bss, and the
+    VMA side of VMA != LMA copies), but nothing the stub loads, and nothing
+    that must survive into the app.
+    """
+    if not prof.scratch_memory:
+        return None
+    mem = prof.memory[prof.scratch_memory]
+    if not mem.available:
+        raise DaisypackError(f"profile {prof.name} [scratch]: memory {mem.name} is "
+                             f"unavailable" + (f": {mem.why}" if mem.why else ""))
+    methods = {r.method for r in rows}
+    work_method = max(sorted(methods), key=lambda m: SCRATCH_WORK_ESTIMATE.get(m, 0),
+                      default="")
+    work = SCRATCH_WORK_ESTIMATE.get(work_method, 0)
+    if not work:
+        work_method = ""
+    size = align(SCRATCH_STACK_ESTIMATE + work, 8)
+    end = mem.limit & ~7
+    start = end - size
+    if start < mem.start:
+        raise DaisypackError(f"stub scratch ({num(size)} B) does not fit in "
+                             f"{mem.name}")
+
+    def hit(lo, hi):
+        return lo < end and start < hi
+
+    for r in rows:
+        if r.method != "xip" and hit(r.lma, r.lma + r.size):
+            raise DaisypackError(
+                f"stub scratch {hexa(start)} .. {hexa(end)} (top of {mem.name}) "
+                f"overlaps the row for {' '.join(r.names)} at {hexa(r.lma)} .. "
+                f"{hexa(r.lma + r.size)}: the stub would overwrite what it loads. "
+                f"Link those sections clear of the top {num(size)} B of {mem.name}")
+    shares = []
+    zeroed = {s.name for s in zero_secs}
+    for sec in secs:
+        if sec.lma != sec.addr and hit(sec.addr, sec.addr + sec.size):
+            shares.append((sec.name, "app startup copies it in"))
+    for sec in nobits.values():
+        if sec.name in zeroed or not hit(sec.addr, sec.addr + sec.size):
+            continue
+        if sec.name not in SCRATCH_SHAREABLE:
+            raise DaisypackError(
+                f"stub scratch {hexa(start)} .. {hexa(end)} (top of {mem.name}) "
+                f"overlaps NOBITS section {sec.name} ({hexa(sec.addr)} .. "
+                f"{hexa(sec.addr + sec.size)}), which may need to survive into the "
+                f"app (e.g. .noinit or a hand-off block). Move it, or narrow "
+                f"[memory.{mem.name}] limit in the app config below it")
+        shares.append((sec.name, "app startup re-creates it"))
+    return Scratch(start, end, mem.name, SCRATCH_STACK_ESTIMATE, work,
+                   work_method, True, sorted(shares))
 
 
 def plan(elf, config, stub):
@@ -902,6 +998,8 @@ def plan(elf, config, stub):
                             sec.size))
     rows.sort(key=lambda r: r.lma)
 
+    scratch = _place_scratch(prof, stub, rows, secs, nobits, zero_secs)
+
     # Entry vector (design 5.1).
     vsym = config.vectors
     if not vsym:
@@ -932,9 +1030,12 @@ def plan(elf, config, stub):
             raise DaisypackError("app XIP content overlaps the synthesised "
                                  f"entry vector at {hexa(rs)}")
         kind, vend = "synthesised", rs + 8
-        why = "stub not built" if not stub.present else "stub scratch not read yet"
-        note = f"synthesised: sp <unknown: {why}>, entry stub"
-        word0 = None
+        if scratch:
+            word0 = scratch.end
+            note = f"synthesised: sp {hexa(word0)} (scratch top), entry stub"
+        else:
+            word0 = None
+            note = "synthesised: sp <unknown: profile declares no [scratch]>, entry stub"
     elif app_vectors == rs:
         kind, vend = "patched", rs + 8
         word0 = app_sp
@@ -1014,7 +1115,7 @@ def plan(elf, config, stub):
         else:
             host.append("entry unchecked (no rule)")
         if word0 is None:
-            host.append("sp unchecked (stub scratch top unknown in step 1)")
+            host.append("sp unchecked (no stub scratch declared)")
         elif prof.sp_reject:
             if _in_ranges(word0, prof.sp_reject):
                 raise DaisypackError(f"host rules: initial SP {hexa(word0)} is in a "
@@ -1026,7 +1127,7 @@ def plan(elf, config, stub):
     return Layout(prof, rs, prof.region_limit, kind, rs, (word0, entry), note,
                   app_vectors, app_reset, [tuple(r) for r in runs], stub,
                   stub_start, stub_end, header_addr, table_addr, rows, image_end,
-                  config.reserves, host, warnings, startup)
+                  config.reserves, host, warnings, startup, scratch)
 
 
 # ---------------------------------------------------------------------------
@@ -1046,10 +1147,22 @@ def format_report(lay):
         sdesc = f"{st.path.name} ({num(st.size)} B)"
     else:
         sdesc = (f"(not built: {st.path}; assumed {num(st.size)} B; "
-                 f"scratch and methods unchecked)")
+                 f"methods unchecked)")
     out.append(f"stub       {hexa(lay.stub_start)} .. {hexa(lay.stub_end)}   {sdesc}")
     nverify = sum(1 for r in lay.rows if r.method == "xip")
     extra = f" ({nverify} verify-only)" if nverify else ""
+    sc = lay.scratch
+    if sc is None:
+        out.append("scratch    none declared by the profile; stub SP unknown")
+    else:
+        work = (f" + {sc.work_method} work {num(sc.work)} B" if sc.work_method
+                else " (no decoder work area)")
+        est = " (estimate; stub info not read yet)" if sc.estimated else ""
+        out.append(f"scratch    {hexa(sc.start)} .. {hexa(sc.end)}   top of "
+                   f"{sc.memory}, {num(sc.size)} B: stack {num(sc.stack)} B"
+                   f"{work}{est}")
+        for name, why in sc.shares:
+            out.append(f"           shares {name} ({why}; the stub is done first)")
     out.append(f"header     {hexa(lay.header_addr)} .. {hexa(lay.table_addr + ROW_SIZE * len(lay.rows))}"
                f"   {len(lay.rows)} row{'s' if len(lay.rows) != 1 else ''}{extra}")
     for r in lay.rows:

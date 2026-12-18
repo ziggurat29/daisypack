@@ -628,9 +628,15 @@ section. The decoders a profile's stub includes are part of that profile.
   `.daisypack.info` is laid out.
 - **First-fit placement** into gaps between XIP sections, rather than
   strictly after the last one.
-- **Scratch placement.** For now, each profile fixes its scratch range
-  (Daisy: the top of DTCM), and the packer refuses an app that loads
-  there. Later, the packer should choose it per app:
+- **Scratch placement.** For now, a profile's `[scratch]` table names a RAM
+  range (`memory = "dtcm"`, `place = "top"`). The packer puts the scratch at
+  its top, sizes it from estimates (a 256 B stack, plus 2 KB if deflate is
+  used) until it reads the stub's `.daisypack.info`, and reports it on a
+  `scratch` line. That line shows the range, its size and breakdown, and
+  any app areas it harmlessly shares. The scratch top becomes a
+  synthesised vector's SP. The packer refuses a scratch that overlaps a
+  row, or a NOBITS section other than ones the app's startup re-creates
+  (`.bss`, heap, stack). Later, the packer should choose it per app:
   - The stub declares its bounded need: the stack plus the largest decoder
     work area among the methods it includes. That is a few hundred bytes for
     LZ4, about 2-3 KB for deflate, and about 16 KB or more for LZMA.
