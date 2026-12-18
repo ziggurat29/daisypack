@@ -67,8 +67,111 @@ def _compress_deflate(data):
     return c.compress(data) + c.flush()
 
 
+# LZ4 block format rules (no frame, no size prefix):
+#   sequence = token, [literal-length extension], literals, offset, [match ext]
+#   token: high nibble = literal length, low nibble = match length - 4;
+#     a nibble of 15 is extended by bytes of 255 plus a final byte < 255
+#   offset: u16 little-endian, 1..65535 (may overlap the output: offset < len)
+#   minimum match length 4
+#   the last sequence is literals only (no offset)
+#   the last 5 bytes of the block are always literals (LASTLITERALS)
+#   a match must not start within the last 12 bytes (MFLIMIT)
+# Match finder: exact 4-byte keys, hash chains over the 64 KiB window, depth
+# LZ4_CHAIN_DEPTH, and lazy matching.  Deterministic, no external packages.
+
+LZ4_WINDOW = 65535
+LZ4_MIN_MATCH = 4
+LZ4_MFLIMIT = 12
+LZ4_LASTLITERALS = 5
+LZ4_CHAIN_DEPTH = 256
+
+
+def _lz4_len(out, n):
+    """Append the 255-run extension for a length field whose nibble was 15."""
+    n -= 15
+    while n >= 255:
+        out.append(255)
+        n -= 255
+    out.append(n)
+
+
+def _lz4_emit(out, lits, mlen, offset):
+    """Append one sequence; mlen == 0 means the final literals-only one."""
+    ll = len(lits)
+    token = (15 if ll >= 15 else ll) << 4
+    if mlen:
+        ml = mlen - LZ4_MIN_MATCH
+        token |= 15 if ml >= 15 else ml
+    out.append(token)
+    if ll >= 15:
+        _lz4_len(out, ll)
+    out += lits
+    if mlen:
+        out += struct.pack("<H", offset)
+        if mlen - LZ4_MIN_MATCH >= 15:
+            _lz4_len(out, mlen - LZ4_MIN_MATCH)
+
+
 def _compress_lz4(data):
-    raise DaisypackError("method lz4: compressor not implemented yet")
+    src = bytes(data)
+    n = len(src)
+    out = bytearray()
+    last_start = n - LZ4_MFLIMIT      # last position a match may start at
+    if last_start < 0:
+        _lz4_emit(out, src, 0, 0)
+        return bytes(out)
+    head = {}                         # 4-byte key -> most recent position
+    prev = [0] * n                    # position -> previous with same key
+    state = [0]                       # next position to insert
+
+    def find(i):
+        """Best (length, offset) at i; length 0 if none.  Inserts up to i-1."""
+        for p in range(state[0], i):
+            k = src[p:p + 4]
+            prev[p] = head.get(k, -1)
+            head[k] = p
+        state[0] = max(state[0], i)
+        maxlen = n - LZ4_LASTLITERALS - i
+        best = 0
+        boff = 0
+        c = head.get(src[i:i + 4], -1)
+        depth = LZ4_CHAIN_DEPTH
+        while c >= 0 and i - c <= LZ4_WINDOW and depth:
+            depth -= 1
+            if best < 4 or src[c + best] == src[i + best]:
+                l = 4
+                step = 64
+                while step:
+                    while l + step <= maxlen and \
+                            src[c + l:c + l + step] == src[i + l:i + l + step]:
+                        l += step
+                    step >>= 1
+                if l > best:
+                    best, boff = l, i - c
+                    if l >= maxlen:
+                        break
+            c = prev[c]
+        return best, boff
+
+    i = anchor = 0
+    cur = None
+    while i <= last_start:
+        m = cur if cur else find(i)
+        cur = None
+        if m[0] >= LZ4_MIN_MATCH:
+            if i + 1 <= last_start:   # lazy: is the next position better?
+                m2 = find(i + 1)
+                if m2[0] > m[0]:
+                    i += 1
+                    cur = m2
+                    continue
+            _lz4_emit(out, src[anchor:i], m[0], m[1])
+            i += m[0]
+            anchor = i
+        else:
+            i += 1
+    _lz4_emit(out, src[anchor:], 0, 0)
+    return bytes(out)
 
 
 COMPRESSORS = {
@@ -76,6 +179,108 @@ COMPRESSORS = {
     "lz4": (2, _compress_lz4),
     "deflate": (3, _compress_deflate),
 }
+
+
+# ---------------------------------------------------------------------------
+# Reference decompressors (host-side oracle for the stub): method id -> fn.
+# Each takes (payload, size) and returns exactly `size` bytes or raises.
+
+def _decompress_stored(payload, size):
+    if len(payload) != size:
+        raise DaisypackError(f"stored: payload {len(payload)} B, expected {size}")
+    return bytes(payload)
+
+
+def _decompress_zero(payload, size):
+    if payload:
+        raise DaisypackError("zero-fill: unexpected payload")
+    return bytes(size)
+
+
+def _decompress_deflate(payload, size):
+    d = zlib.decompressobj(-15)
+    try:
+        out = d.decompress(payload, size + 1)
+    except zlib.error as e:
+        raise DaisypackError(f"deflate: {e}") from None
+    if len(out) != size or not d.eof or d.unused_data:
+        raise DaisypackError(f"deflate: bad stream or size (got {len(out)}, expected {size})")
+    return out
+
+
+def _decompress_lz4(payload, size):
+    src = bytes(payload)
+    n = len(src)
+    out = bytearray()
+    i = 0
+
+    def ext(i):
+        total = 0
+        while True:
+            if i >= n:
+                raise DaisypackError("lz4: truncated length")
+            b = src[i]
+            i += 1
+            total += b
+            if b != 255:
+                return total, i
+
+    while True:
+        if i >= n:
+            raise DaisypackError("lz4: missing token")
+        token = src[i]
+        i += 1
+        ll = token >> 4
+        if ll == 15:
+            e, i = ext(i)
+            ll += e
+        if i + ll > n:
+            raise DaisypackError("lz4: literals overrun input")
+        out += src[i:i + ll]
+        i += ll
+        if len(out) > size:
+            raise DaisypackError("lz4: output exceeds expected size")
+        if i == n:
+            break                     # final literals-only sequence
+        if i + 2 > n:
+            raise DaisypackError("lz4: truncated offset")
+        off = src[i] | src[i + 1] << 8
+        i += 2
+        ml = token & 15
+        if ml == 15:
+            e, i = ext(i)
+            ml += e
+        ml += LZ4_MIN_MATCH
+        if off == 0 or off > len(out):
+            raise DaisypackError(f"lz4: bad offset {off} at output {len(out)}")
+        if len(out) + ml > size:
+            raise DaisypackError("lz4: output exceeds expected size")
+        s = len(out) - off
+        if off >= ml:
+            out += out[s:s + ml]
+        else:                         # overlapping: repeat the off-byte period
+            pat = bytes(out[s:])
+            out += (pat * (ml // off + 1))[:ml]
+    if len(out) != size:
+        raise DaisypackError(f"lz4: decoded {len(out)} B, expected {size}")
+    return bytes(out)
+
+
+DECOMPRESSORS = {
+    1: _decompress_stored,
+    2: _decompress_lz4,
+    3: _decompress_deflate,
+    4: _decompress_zero,
+}
+
+
+def unpack_row(method_id, payload, size):
+    """Reconstruct a row's `size` bytes from its payload (method ids 1-4)."""
+    try:
+        fn = DECOMPRESSORS[method_id]
+    except KeyError:
+        raise DaisypackError(f"unpack_row: no payload decoder for method {method_id}") from None
+    return fn(payload, size)
 
 
 # ---------------------------------------------------------------------------

@@ -592,6 +592,7 @@ and C++ with HAL and DSP code), 2026-12-17:
 |---|---|---|---|
 | none | 145,944 B | 100% | 0 |
 | LZ4 HC (level 12, block) | 110,929 B | 76% | ~116 B |
+| LZ4, daisypack's own compressor | 111,121 B | 76% | same |
 | LZSS 12/4 (estimate, no decoder written) | 113,096 B | 77% | ~156 B |
 | raw deflate (level 9) | 96,669 B | 66% | ~1.5-3 KB |
 | LZMA | 84,840 B | 58% | ~5-8 KB + ~16 KB RAM |
@@ -608,8 +609,13 @@ section. The decoders a profile's stub includes are part of that profile.
   package would cost is reproducibility: the same ELF would pack to different
   bytes depending on whether it happened to be installed.
 - **The decoder** is hand-written in `src/stubs/common/`.
-- **If the ratio trails HC-12 too far** (110,929 B above), the fix is a
-  better match search in our compressor, not a dependency.
+- **Ratio against HC-12 [measured]:** 111,121 B against 110,929 B, 0.17%
+  larger, in about 0.1 s. The match finder uses hash chains over the 64 KiB
+  window (depth 256) with one-step lazy matching. Depth 4096 gained only
+  6 B. Any further gain would need an optimal parse, and would still come
+  from our compressor, not a dependency.
+- **Reference unpacker.** `unpack_row()` in `daisypack.py` decodes every
+  method strictly. It is the host-side oracle for stub tests.
 - **Deflate** uses `zlib` on the host (stdlib), and a decoder from `libs/` on
   the stub side when it is added.
 
@@ -620,11 +626,21 @@ section. The decoders a profile's stub includes are part of that profile.
 - **Stub build details**: how `common/`'s make fragment combines the core
   loop, the decoders and a board's hooks into one ELF per profile; and how
   `.daisypack.info` is laid out.
-- **Our LZ4 compressor's ratio** against HC-12, on the image of section 9.
 - **First-fit placement** into gaps between XIP sections, rather than
   strictly after the last one.
+- **Scratch placement.** For now, each profile fixes its scratch range
+  (Daisy: the top of DTCM), and the packer refuses an app that loads
+  there. Later, the packer should choose it per app:
+  - The stub declares its bounded need: the stack plus the largest decoder
+    work area among the methods it includes. That is a few hundred bytes for
+    LZ4, about 2-3 KB for deflate, and about 16 KB or more for LZMA.
+  - The packer finds a hole: usable RAM that no row loads, or the app's
+    NOBITS sections that its startup re-creates (`.bss`, stack, heap).
+  - It never uses `.noinit` or hand-off areas, which must survive.
+  - To keep this a packer-only change, the stub addresses scratch through
+    an absolute symbol that the packer relocates, from the first stub on.
 - **Deflate work area**: its size, and whether it is stack or a declared
-  scratch range.
+  scratch range (see scratch placement above).
 - **CRC-32 implementation in the stub**: a software table, a bitwise loop,
   or a board's hardware CRC unit (a profile matter).
 - **A "leave stored at its flash LMA" option** (`AT> FLASH`) for very small

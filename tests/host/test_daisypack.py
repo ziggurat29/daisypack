@@ -298,14 +298,16 @@ def test_stored_and_deflate_sizes(tmp_path):
     assert "deflate" in dp.format_report(lay)
 
 
-def test_lz4_not_implemented(tmp_path):
-    with pytest.raises(dp.DaisypackError, match="not implemented yet"):
-        make(tmp_path, ramapp_secs(), SYMS, '[defaults]\nmethod = "lz4"')
+def test_lz4_method(tmp_path):
+    lay, _ = make(tmp_path, ramapp_secs(), SYMS, '[defaults]\nmethod = "lz4"')
+    r = lay.rows[0]
+    assert r.method == "lz4"
+    assert dp.unpack_row(2, r.payload, 0x100 + 0x300) == vec() + b"\x11" * 0x300
 
 
 def test_default_method_is_lz4(tmp_path):
-    with pytest.raises(dp.DaisypackError, match="lz4"):
-        make(tmp_path, ramapp_secs(), SYMS)
+    lay, _ = make(tmp_path, ramapp_secs(), SYMS)
+    assert lay.rows[0].method == "lz4"
 
 
 # ---- CLI
