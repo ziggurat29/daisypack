@@ -1591,19 +1591,25 @@ def build_output(elf, lay):
     if not shstr.endswith(b"\0"):
         shstr += b"\0"
     name_off = {}
-    for nm in (VECTOR_SECTION, FILL_SECTION, MAIN_SECTION):
-        name_off[nm] = len(shstr)
-        shstr += nm.encode() + b"\0"
+
+    def add_name(nm):
+        if nm not in name_off:
+            name_off[nm] = len(shstr)
+            shstr.extend(nm.encode() + b"\0")
+        return name_off[nm]
+
     new = []   # (raw header, piece)
+    n_fill = 0  # fill sections are numbered in address order: .daisypack.fill.0, ...
     for p in pk.pieces:
         if p.kind == "vector":
-            new.append(([name_off[VECTOR_SECTION], SHT_PROGBITS, SHF_ALLOC,
+            new.append(([add_name(VECTOR_SECTION), SHT_PROGBITS, SHF_ALLOC,
                          p.start, 0, p.end - p.start, 0, 0, 4, 0], p))
         elif p.kind == "fill":
-            new.append(([name_off[FILL_SECTION], SHT_PROGBITS, SHF_ALLOC,
-                         p.start, 0, p.end - p.start, 0, 0, 1, 0], p))
+            new.append(([add_name(f"{FILL_SECTION}.{n_fill}"), SHT_PROGBITS,
+                         SHF_ALLOC, p.start, 0, p.end - p.start, 0, 0, 1, 0], p))
+            n_fill += 1
     dp_piece = next(p for p in pk.pieces if p.kind == "daisypack")
-    new.append(([name_off[MAIN_SECTION], SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR,
+    new.append(([add_name(MAIN_SECTION), SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR,
                  dp_piece.start, 0, dp_piece.end - dp_piece.start, 0, 0,
                  lay.stub.align, 0], dp_piece))
 
@@ -1794,6 +1800,13 @@ def cmd_pack(args):
     if not args.dry_run and not args.output:
         raise DaisypackError("pack: -o OUT.elf is required (or use --dry-run)")
     config = load_config(args.config, args.profile_dir)
+    if args.stub:
+        # Override the profile's stub (stub development, in-tree builds).
+        # Relative to the cwd; an explicit stub must exist, even for a dry run.
+        stub_path = Path(args.stub).resolve()
+        if not stub_path.is_file():
+            raise DaisypackError(f"--stub {args.stub}: not found")
+        config.profile.stub = stub_path
     elf = read_elf(args.input)
     stub = load_stub(config.profile, args.dry_run)
     lay = plan(elf, config, stub)
@@ -2080,6 +2093,9 @@ def build_parser():
     p.add_argument("--map", metavar="FILE", help="also write the layout report")
     p.add_argument("--profile-dir", action="append", default=[], metavar="DIR",
                    help="extra profile search directory (repeatable)")
+    p.add_argument("--stub", metavar="STUB.elf",
+                   help="use this stub ELF instead of the profile's "
+                        "(relative to the current directory)")
     p.set_defaults(func=cmd_pack)
     i = sub.add_parser("info", help="describe a stub or packed image")
     i.add_argument("file")

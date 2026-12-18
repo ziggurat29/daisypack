@@ -48,7 +48,7 @@ From the DaisyBootloader source, `shared/bootloader.cpp` (`startup_process`,
 | entry hook | none |
 | bring-up hook | none: the bootloader has mapped QSPI |
 | hand-off hook | none: the bootloader has written `boot_info` |
-| failure hook | `boot_info.status = INF_TIMEOUT` and reset: stay in the bootloader's DFU (section 7.3) |
+| failure hook | `DIAG_FAIL`, then `boot_info.status = INF_TIMEOUT` and reset (`SCB->AIRCR`): stay in the bootloader's DFU (section 7.3) |
 
 Every reset passes through the bootloader's DFU window, so a broken stub
 never bricks the board under this profile.
@@ -62,7 +62,7 @@ never bricks the board under this profile.
 | entry hook | none (a reset-trick variant would use it; see the design doc, section 6) |
 | bring-up hook | none |
 | hand-off hook | the `boot_info` write (section 7.4) |
-| failure hook | system ROM DFU, or halt with an LED code |
+| failure hook | `DIAG_FAIL`, then halt with an LED code on PC7: reason N is N blinks, then a pause (ROM DFU is not used) |
 
 **QSPI is not set up** in this profile. Any row whose `src`, or any XIP
 content, lies in QSPI is therefore a pack-time error here.
@@ -70,6 +70,29 @@ content, lies in QSPI is therefore a pack-time error here.
 A typical use: an app that is too large for internal flash as linked, packed
 as one LZ4 or deflate row into AXI SRAM (libDaisy's `BOOT_SRAM` link,
 unmodified), with everything else in internal flash.
+
+**Hook details (both profiles).** The hooks touch backup SRAM, so they
+first set `RCC_AHB4ENR` bit 28 (BKPRAMEN) and `PWR_CR1` bit 8 (DBP), and read
+both back. The stub's diagnostic words (`DIAG_FAIL`, `DIAG_CYCLES`) are in
+`README.md` and `daisy_seed_diag.h`. The `-timing` variants enable the DWT
+cycle counter in the entry hook and leave it running at the hand-off (libDaisy
+resets and enables it itself). The no-bl failure delay is a calibrated busy
+loop, good to perhaps 30%, since the clocks are the reset ones.
+
+**Hardware findings (2026-12-18) [measured].**
+- **D2 SRAM is clocked off after reset**, and stores to it are lost without
+  a fault. The bring-up hook (both profiles) sets `RCC_AHB2ENR` bits 29..31
+  (SRAM1..3), as libDaisy's `SystemInit` does.
+- **libDaisy's `BOOT_SRAM`/`BOOT_QSPI` startup skips `SystemInit`**
+  (`#ifndef BOOT_APP`), trusting the bootloader to have run it. With no
+  bootloader the FPU stays off and the app's first FPU instruction takes a
+  NOCP UsageFault (in a static constructor, before `main`). The no-bl
+  hand-off hook therefore also sets `SCB->CPACR` CP10/CP11 to full access.
+- **The stock bootloader hands over with SysTick running, interrupts
+  unmasked and peripheral IRQs enabled and pending.** The stub restores the
+  launcher's PRIMASK, so an app must have handlers for these, or quiet them
+  before anything else (libDaisy apps have the handlers). The self-test app
+  quiets them in a catch-all handler.
 
 ## 5. Later profiles **[open]**
 
@@ -152,8 +175,17 @@ relevant.
 
 ## 8. Open questions for this board
 
-- How long decompression takes at reset clocks, from QSPI and from internal
-  flash, and whether the I-cache is worth enabling in the stub.
+- ~~How long decompression takes at reset clocks~~ **Measured** (timing
+  stubs, DWT cycles entry to hand-off, 64 MHz HSI, caches off; one LZ4 row of
+  145,944 B decoded from 111,121 B into AXI SRAM):
+  - from internal flash (no-bl): 6.09 M cycles, **95 ms**;
+  - from QSPI (stock-bl): 62.9 M cycles, **983 ms**, about 10x slower.
+
+  The QSPI figure is dominated by uncached byte reads from the mapped
+  window. **[open]** whether enabling the I/D-cache in the stub (and
+  cleaning/disabling it before the hand-off), or raising the clock, is worth
+  its size. The self-test images (about 6 KB) take 11 ms (no-bl) and
+  110 to 117 ms (stock-bl).
 - CRC-32 in software, or the H7's hardware CRC unit (the stub runs before
   any HAL init).
 - The largest image the stock bootloader's DFU and SD paths accept in QSPI.

@@ -419,6 +419,44 @@ def test_cli_real_run_with_stub(tmp_path):
     assert dp.read_elf(out).entry == 0x90040009
 
 
+TEMPLATE_STUB = SCRIPT.parents[2] / "build" / "stubs" / "template" / "template.elf"
+
+
+def test_cli_stub_override(tmp_path):
+    if not TEMPLATE_STUB.exists():
+        pytest.skip("template stub not built")
+    elf = write_elf(tmp_path / "a.elf", ramapp_secs(), SYMS)
+    cfg = tmp_path / "app.toml"
+    cfg.write_text('profile = "daisy-seed-stock-bl"\n[defaults]\nmethod = "stored"\n',
+                   encoding="utf-8")
+    out = tmp_path / "out.elf"
+    base = ["pack", str(elf), "-c", str(cfg), "--profile-dir", str(PROFILE_DIR)]
+    # without --stub the profile's (unbuilt) stub is missing: a real run fails
+    assert run_cli(*base, "-o", str(out)).returncode == 1
+    # relative to the cwd (the repo root here; tmp may be on another drive)
+    r = subprocess.run([sys.executable, str(SCRIPT), *base, "--stub",
+                        "build/stubs/template/template.elf", "-o", str(out)],
+                       capture_output=True, text=True, cwd=SCRIPT.parents[2])
+    assert r.returncode == 0, r.stderr
+    assert "template.elf (" in r.stdout and "'template'" in r.stdout
+    assert "not built" not in r.stdout
+    info = run_cli("info", str(out))
+    assert info.returncode == 0 and "all checks OK" in info.stdout
+    # a dry run reads the override too (real sizes, no estimate)
+    dry = run_cli(*base, "--stub", str(TEMPLATE_STUB), "--dry-run")
+    assert dry.returncode == 0 and dry.stdout == r.stdout
+
+
+def test_cli_stub_override_missing(tmp_path):
+    elf = write_elf(tmp_path / "a.elf", ramapp_secs(), SYMS)
+    cfg = tmp_path / "app.toml"
+    cfg.write_text('profile = "daisy-seed-stock-bl"\n', encoding="utf-8")
+    r = run_cli("pack", str(elf), "-c", str(cfg), "--profile-dir", str(PROFILE_DIR),
+                "--stub", str(tmp_path / "nope.elf"), "--dry-run")
+    assert r.returncode == 1
+    assert "--stub" in r.stderr and "not found" in r.stderr
+
+
 # ---- zero-fill and startup duties
 
 def _zero_secs():

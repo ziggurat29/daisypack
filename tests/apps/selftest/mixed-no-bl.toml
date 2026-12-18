@@ -1,0 +1,24 @@
+# Self-test app, layout "mixed", with no bootloader (image in internal flash).
+# Vectors, reset handler and check code run in place from internal flash (the
+# packer patches the vector table); the rest is loaded into RAM.
+profile = "daisy-seed-no-bl"
+
+[defaults]
+method = "lz4"
+
+[sections.".text"]      # in place: verify-only row
+verify = true
+
+[sections.".itcm_text"] # code for ITCM
+method = "lz4"
+verify = true
+
+[sections.".comp_table"]
+method = "lz4"
+verify = true
+
+[sections.".rand_table"]
+method = "stored"       # incompressible: LZ4 would only expand it
+
+[sections.".zero_buf"]
+zero = true             # NOBITS, opted into zero-fill; the app checks it

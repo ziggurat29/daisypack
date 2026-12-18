@@ -175,7 +175,8 @@ def test_structure(tmp_path, app):
         assert added == [".daisypack.vector", ".daisypack"]
     else:
         # hole after the vectors, 1 B after .rodata, pad before the stub
-        assert added == [".daisypack.fill"] * 3 + [".daisypack"]
+        assert added == [".daisypack.fill.0", ".daisypack.fill.1",
+                         ".daisypack.fill.2", ".daisypack"]
     ram_names = {n for r in lay.rows if r.method in dp.COMPRESSORS for n in r.names}
     for i, n in enumerate(inames):
         old, new = ishs[i], shs[i]

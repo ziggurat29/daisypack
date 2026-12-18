@@ -5,6 +5,7 @@
 #   STUB_SRCS   the board's own .c/.S files (paths relative to the Makefile)
 # Optional:
 #   STUB_BUILD  build directory (default ../../../build/stubs/$(STUB_NAME))
+#   STUB_EXTRA_CFLAGS  extra compiler flags (e.g. -D defines of a variant)
 #
 # Provides: $(STUB_BUILD)/$(STUB_NAME).elf (linked at 0), the variables
 # STUB_OBJS, STUB_LDFLAGS and STUB_CC, and the targets "all" and "clean".
@@ -22,6 +23,8 @@ STUB_CFLAGS := -mcpu=cortex-m7 -mthumb -mfloat-abi=soft -Os -ffreestanding \
     -ffunction-sections -fdata-sections -fno-unwind-tables \
     -fno-asynchronous-unwind-tables -fstack-usage -Wall -Wextra -Werror \
     -I$(STUB_COMMON) -MMD -MP
+
+STUB_CFLAGS += $(STUB_EXTRA_CFLAGS)
 
 # -q is --emit-relocs: the packer rebases the stub from those relocations.
 STUB_LDFLAGS := -mcpu=cortex-m7 -mthumb -mfloat-abi=soft -nostdlib \

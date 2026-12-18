@@ -46,6 +46,10 @@ to use the tool.
 
 - `daisypack pack IN.elf -c app.toml -o OUT.elf`
 - `--dry-run` and `--map`: reading the layout report, and leaving slack.
+- `--stub STUB.elf`: use this stub instead of the one the profile names
+  (for stub development, or stubs built outside the profile directory).
+  The path is relative to the current directory and must exist, even for
+  `--dry-run`. The report's `stub` line names the stub used.
 - `daisypack info`: what is in a stub, or in a packed image.
 - Wiring it into a make build.
 

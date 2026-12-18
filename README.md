@@ -14,8 +14,11 @@ Seed as its first target profile.)
 
 ## Status
 
-Design only (draft 0.5). See
-[docs/self-loading-image.md](docs/self-loading-image.md).
+Working on the Daisy Seed: `pack` and `info`, LZ4, and stubs for the stock
+Daisy bootloader and for no bootloader, verified on hardware
+(`tests/target/`). Stubs are prebuilt for now, so `pack --stub` is needed.
+The design, including the proposed move to stubs assembled from
+components, is [docs/self-loading-image.md](docs/self-loading-image.md).
 
 ## Documents
 

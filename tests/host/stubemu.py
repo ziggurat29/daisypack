@@ -11,7 +11,7 @@ import zlib
 import pytest
 
 from unicorn import (Uc, UC_ARCH_ARM, UC_MODE_THUMB, UC_MODE_MCLASS,
-                     UC_HOOK_CODE)
+                     UC_HOOK_CODE, UC_HOOK_MEM_WRITE, UC_HOOK_MEM_READ)
 from unicorn.arm_const import (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2,
                                UC_ARM_REG_R3, UC_ARM_REG_SP, UC_ARM_REG_LR,
                                UC_CPU_ARM_CORTEX_M7)
@@ -27,6 +27,19 @@ STACK_TOP = 0x20020000
 WORK = 0x2001F700
 FILL = 0xA5               # RAM is pre-filled with this, to catch stray writes
 INSN_CAP = 100_000_000
+
+# More of the Daisy Seed's memory map, mapped as plain RAM (the Daisy stub
+# tests): ITCM, D2 SRAM, backup SRAM, internal flash (zeroed), and one page
+# each of the registers the Daisy hooks touch (zeroed; they are not modelled,
+# so a write simply reads back).
+ITCM = (0x00000000, 0x10000)
+D2_SRAM = (0x30000000, 0x48000)
+BKP_SRAM = (0x38800000, 0x1000)
+INT_FLASH = (0x08000000, 0x20000)
+REG_PAGES = (0x58020000,   # GPIOC
+             0x58024000,   # RCC (AHB4ENR at 0x580244E0) and PWR (CR1, 0x58024800)
+             0xE0001000)   # DWT
+FILLED = (RAM1, RAM2, ITCM, D2_SRAM, BKP_SRAM)
 
 
 def read_elf_symbols(path):
@@ -97,26 +110,59 @@ class Emu:
         self.uc.mem_map(*RAM1)
         self.uc.mem_map(*RAM2)
         self.uc.mem_map(SCS, PAGE)
+        for base, size in (ITCM, D2_SRAM, BKP_SRAM, INT_FLASH):
+            self.uc.mem_map(base, size)
+        for base in REG_PAGES:
+            self.uc.mem_map(base, PAGE)
+        self.last_write = None
+        self.cyccnt = 0
         self.fill_ram()
 
     def fill_ram(self):
-        for base, size in (RAM1, RAM2):
+        for base, size in FILLED:
             self.uc.mem_write(base, bytes([FILL]) * size)
         self.uc.mem_write(SCS, bytes(PAGE))
         self.uc.mem_write(FLASH_BASE, bytes(FLASH_SIZE))
+        self.uc.mem_write(INT_FLASH[0], bytes(INT_FLASH[1]))
+        for base in REG_PAGES:
+            self.uc.mem_write(base, bytes(PAGE))
+        self.last_write = None
+        self.cyccnt = 0
 
-    def run(self, start, stops, sp=None, regs=None):
+    def word(self, addr):
+        return struct.unpack("<I", bytes(self.uc.mem_read(addr, 4)))[0]
+
+    def run(self, start, stops, sp=None, regs=None, wstops=None, cycle_reg=None):
         """Run from `start` (Thumb bit included) until PC reaches one of
-        `stops` (a dict name -> even address). Returns (name or None, uc)."""
+        `stops` (a dict name -> even address), or until a 32-bit store to one
+        of `wstops` (name -> address; the store's (address, value) is left in
+        self.last_write). If `cycle_reg` is an address, every read of it
+        returns a counter that advances by 1000 (a stand-in for DWT_CYCCNT).
+        Returns the name that stopped it, or None."""
         uc = self.uc
         hit = []
+        self.last_write = None
 
         def cb(_uc, addr, _size, _user):
             hit.append(addr)
             _uc.emu_stop()
 
+        def wcb(_uc, _access, addr, _size, value, _user):
+            hit.append(addr)
+            self.last_write = (addr, value & 0xFFFFFFFF)
+            _uc.emu_stop()
+
+        def rcb(_uc, _access, addr, _size, _value, _user):
+            self.cyccnt += 1000
+            _uc.mem_write(addr, struct.pack("<I", self.cyccnt))
+
         hooks = [uc.hook_add(UC_HOOK_CODE, cb, begin=a, end=a)
                  for a in stops.values()]
+        hooks += [uc.hook_add(UC_HOOK_MEM_WRITE, wcb, begin=a, end=a + 3)
+                  for a in (wstops or {}).values()]
+        if cycle_reg is not None:
+            hooks.append(uc.hook_add(UC_HOOK_MEM_READ, rcb, begin=cycle_reg,
+                                     end=cycle_reg + 3))
         if sp is not None:
             uc.reg_write(UC_ARM_REG_SP, sp)
         for reg, val in (regs or {}).items():
@@ -128,8 +174,8 @@ class Emu:
                 uc.hook_del(h)
         if not hit:
             return None
-        for name, a in stops.items():
-            if a == hit[0]:
+        for name, a in list(stops.items()) + list((wstops or {}).items()):
+            if hit[0] == a or (name in (wstops or {}) and a <= hit[0] < a + 4):
                 return name
         raise AssertionError("stopped at an unknown address")
 

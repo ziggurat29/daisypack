@@ -10,6 +10,10 @@ Each claim is marked **[verified]** (checked in source or measured, with the
 provenance in section 12), **[decided]** (a design choice), or **[open]**
 (section 10).
 
+Pending for 0.7: section 13 proposes assembling the stub at pack time from
+a library of components, chosen by per-platform logic. It is under review
+and not yet implemented.
+
 Changes since 0.5:
 - This document is now platform- and project-neutral. The Daisy Seed
   profiles, its bootloader and the libDaisy notes moved to
@@ -377,7 +381,8 @@ status is 0 only if all are OK. Any other file is an error.
   - `.daisypack` (`ALLOC`, `EXECINSTR`): the stub, header, table and
     payloads, contiguous from the stub's address to the image end;
   - `.daisypack.vector`: the synthesised two-word vector, if any;
-  - `.daisypack.fill`: one per `0xFF` gap outside `.daisypack`, so that
+  - `.daisypack.fill.0`, `.daisypack.fill.1`, ...: one per `0xFF` gap
+    outside `.daisypack`, numbered in address order, so that
     tools that work from sections (`objcopy -O binary`, `size`) see the same
     bytes as those that work from segments. Pads inside `.daisypack` are
     part of it.
@@ -662,11 +667,13 @@ section. The decoders a profile's stub includes are part of that profile.
 ## 10. Open questions
 
 - **Decompression time** at reset clocks, and whether the stub should
-  enable the I-cache. This is a per-board measurement.
+  enable the I-cache. This is a per-board measurement. The first board's
+  figures are in its `NOTES.md` (section 8).
 - **Stub build details** are settled for the template stub
   (`src/stubs/common/stub.mk`, `stub.ld`; `.daisypack.info` is the 80 B
-  `struct daisypack_info` in `daisypack_stub.h`). A board stub building
-  several profiles from one `hooks.c` is still to do.
+  `struct daisypack_info` in `daisypack_stub.h`). The Daisy Seed builds
+  several stub variants from one `hooks.c`. Section 13 proposes replacing
+  prebuilt stubs with components assembled at pack time.
 - **First-fit placement** into gaps between XIP sections, rather than
   strictly after the last one.
 - **Scratch placement.** For now, a profile's `[scratch]` table names a RAM
@@ -808,3 +815,228 @@ print(len(d), len(z.compress(d) + z.flush()),
 - Compression figures (section 9): Python `zlib`, `lzma` and `lz4` 4.4.5,
   run on the raw `.bin` of the image described there, 2026-12-17.
 - Board-specific facts are cited in each board's `NOTES.md`.
+
+## 13. Stubs assembled from components **[proposed]**
+
+Status: proposed 2026-12-18, for review. Nothing here is implemented. When
+it is adopted, it replaces the one-prebuilt-stub-per-profile model of
+sections 5.2, 6 and 11.1, and those sections will be rewritten to match.
+
+### 13.1 Why
+
+Prebuilt stubs multiply. One board already needs four builds (two hosts,
+each with and without timing), and an SDRAM destination doubles that. Every
+build carries everything its profile might need, whether or not the app
+uses it. Hardware bring-up on the first board showed the kind of thing that
+varies per app, not per board:
+- a RAM bank that needs its clock turned on before the stub writes to it;
+- the FPU, which an app's startup may expect a launcher to have enabled;
+- the interrupt state the app inherits;
+- external RAM (an SDRAM controller) and, in some layouts, a QSPI mapping.
+
+The packer already rebases and patches a stub. It is a linker of sorts
+already. This section makes it one: the stub is **assembled at pack time**
+from a library of components, chosen per app, so that an app pays only for
+what it uses, and a new decompressor is one new component with nothing else
+rebuilt.
+
+### 13.2 The pieces
+
+- **Core.** The fixed part:
+  - the head (section 5.2);
+  - the header and table checks, `table_crc`, and the row loop;
+  - the final jump.
+
+  It calls one function per phase (`entry`, `bringup`, `handoff`,
+  `failure`) and one decode function per method id. The packer generates
+  those functions (13.4).
+- **Components.** Each is one or more functions in a relocatable object
+  (`.o`), plus a metadata section, `.daisypack.comp` (13.3). Examples:
+  - generic Cortex-M: CRC-32, the LZ4 decoder, a deflate decoder, the FPU
+    enable, the I-cache enable, interrupt quiesce, a reset;
+  - per chip family: the STM32H7 D2 SRAM clocks, the FMC SDRAM bring-up,
+    a QSPI memory-mapped bring-up;
+  - per board: failure handlers (an LED code, a reset into a bootloader's
+    DFU), and a hand-off that writes a bootloader's shared state.
+- **Library.** All of a platform's components, for every host it supports,
+  in one `ar` archive (`.a`). The packer reads `ar` itself (the format is
+  trivial), so the host still needs nothing but Python.
+- **Platform logic.** A Python module per platform (13.5) that decides which
+  components go in, with which parameters.
+
+### 13.3 Component metadata
+
+Each object carries a non-loaded `.daisypack.comp` section, so the archive
+needs no separate index. It holds:
+- the component's name, and its ABI version;
+- the phase it joins, if any, and its order within the phase (`after`,
+  `before` other names);
+- what it **provides**: a method id (a decoder), `failure` (exactly one per
+  stub), or a named capability (`crc32`);
+- what it **requires**: other components or capabilities. The packer
+  closes the set over these, and refuses on a conflict or a cycle;
+- its worst-case stack, and its work-area need (decoders);
+- its **parameters**: named, typed slots in a parameter block, with
+  defaults (an LED port and pin, SDRAM timings, a reset clock). The packer
+  writes their values from the profile or the app config, the same way it
+  writes the scratch symbols today.
+
+The format is a fixed C struct, like `.daisypack.info`, built from a macro in
+the stub SDK, so that component authors never write it by hand.
+
+### 13.4 The linker
+
+The packer links the core and the chosen components into one blob at the
+stub's final address:
+1. **Select.** Start from the platform module's list (13.5), and close it
+   over `requires`.
+2. **Generate glue.** For each phase, a call list in the declared order. For
+   decoding, a table from method id to decode function. The glue is
+   generated data and a small fixed dispatcher in the core, not generated
+   code.
+3. **Lay out.** The core first (its head is the entry), then the components
+   in a deterministic order, each section aligned as its object requires.
+4. **Resolve and relocate.** Global symbols are resolved across the chosen
+   objects. An unresolved reference names the component that needs it.
+5. **Report.** Every component, its size, and why it is in (13.7).
+
+**Limits, to keep the linker small.** Components are Thumb-2, built with
+`-Os -ffunction-sections -fdata-sections`, freestanding, with no `.data`,
+`.bss`, small-data or GOT, and only these relocations:
+- `R_ARM_ABS32`;
+- `R_ARM_THM_CALL`, `R_ARM_THM_JUMP24`, `R_ARM_THM_JUMP11`,
+  `R_ARM_THM_JUMP8`;
+- `R_ARM_THM_MOVW_ABS_NC`, `R_ARM_THM_MOVT_ABS`;
+- `R_ARM_REL32` within the blob.
+
+Anything else is refused with the component's and the section's name. A
+`check-component` command (the planned `check-stub`, generalised) applies
+the same rules at build time, so an author finds out before a user does.
+Within an object, the packer may drop unreferenced function sections, as
+`--gc-sections` does.
+
+### 13.5 Platform logic: the smart linker
+
+There is no universal rule engine. The generic core keeps everything that is
+the same everywhere:
+- reading ELFs;
+- planning rows, compressing, and linking;
+- writing the output;
+- CRCs, `info` and the report.
+
+Each platform supplies a Python module behind a small, versioned interface.
+It is given the app ELF, the merged profile and the app config, and it
+returns:
+- the component list, and a reason for each entry;
+- parameter values;
+- the interrupt hand-off policy (13.6);
+- any extra checks, as errors or warnings (for example, refusing an entry
+  vector the platform's bootloader would reject).
+
+Its rules can be as specific as the platform warrants. For example, on the
+Daisy Seed:
+- **Clocks.** A row that loads into D2 SRAM requires `d2sram_clock`.
+- **External RAM.** A row into SDRAM requires `fmc_sdram`, with timings
+  from the profile.
+- **FPU.** A no-bootloader host, with an app whose ELF attributes say
+  hard-float, requires `fpu_enable`. libDaisy's RAM-app startup skips
+  `SystemInit` (`NOTES.md`).
+- **Bootloader state.** A no-bootloader host, with an app that has
+  libDaisy's `boot_info` in `.backup_sram`, requires the `boot_info`
+  hand-off.
+- **Decoders.** One for each method the rows actually use.
+
+A profile can also declare dependencies directly (`requires = [...]` on a
+memory range, say). The module decides what such a declaration means for
+its platform.
+
+**Explicit overrides.** An app config can add or remove components, and set
+parameters:
+
+```toml
+[stub]
+add = ["irq_quiesce"]
+remove = ["fpu_enable"]   # this app enables the FPU itself
+[stub.params]
+led = "PC7"
+```
+
+Removing a component that another component requires is an error, which
+names both. The report marks every override.
+
+### 13.6 Interrupts at the hand-off
+
+The stub always runs masked: the head masks interrupts on its first
+instruction. What matters is the state the app inherits. There are three
+policies, chosen by the platform module, and overridable in the app config:
+- **`restore`**: the launcher's PRIMASK, as today. With no launcher, this
+  is the reset state (unmasked, nothing enabled), which is what ordinary
+  startup code and HAL-based apps expect. They often never unmask anything
+  themselves; a HAL tick runs on the SysTick interrupt.
+- **`quiesce`**: stop SysTick, disable and clear every NVIC line, then
+  unmask. The app starts as if from reset, even after a launcher that left
+  sources running and pending.
+- **`masked`**: leave PRIMASK set. This is correct only for an app that
+  unmasks interrupts itself. It is never a default.
+
+**Daisy defaults.** `restore` under the stock bootloader: libDaisy apps
+have handlers for what it leaves running. `restore` with no bootloader,
+which there equals the reset state.
+
+### 13.7 Report and traceability
+
+- **The report.** `--dry-run` and real runs both list the stub as built:
+  each component, its size, and why it is there ("row `.rand_table` loads to
+  `d2_sram`", "app is hard-float, host runs no `SystemInit`", "app config:
+  add"). This is also how the stub's size is explained.
+- **Recorded in the output.** A non-loaded section in the output ELF holds:
+  - the bundle's name and version;
+  - the component list, with each component's name and version;
+  - the parameter values.
+
+  `info` shows it, so an image can always be traced to what built it.
+- **Debug symbols.** The output ELF carries symbols for the assembled
+  stub, so a debugger shows its functions by name. `--emit-stub FILE` also
+  writes the assembled stub as its own ELF.
+
+### 13.8 Packaging **[open]**
+
+The proposal is one file per platform, a **bundle**: a zip holding:
+- the component library (`.a`);
+- the platform module;
+- the profiles;
+- a manifest with versions.
+
+The packer reads it in memory. Python can import the module straight from
+the zip (`zipimport`, in the stdlib), so nothing is extracted. During
+development the packer reads the same layout from a directory, through the
+same interface.
+
+**Trust.** A bundle contains code that the packer runs. Loading one is
+exactly as trusted as running the packer itself, and the user guide will
+say so.
+
+### 13.9 Testing
+
+The number of possible stubs grows quickly, so testing is per part:
+- **Components:** each is tested alone in the emulator, behind a test core.
+- **The linker:** its output for a fixed selection must match `ld`'s link of
+  the same objects at the same base, as the rebase test does today.
+- **Platform modules:** tested as plain Python. Given these ELF facts and
+  this config, they must choose these components and parameters.
+- **Hardware:** a few combinations per platform. The current target cases
+  (`tests/target/`) are the regression gate: a stub assembled from
+  components must pass them as today's prebuilt stubs do.
+
+### 13.10 Migration
+
+1. Split today's Daisy stubs into a core and components, and add the linker
+   and the archive reader. Behaviour stays the same: the assembled stubs
+   must pass the ten hardware cases.
+2. Add the platform module interface, and the Daisy module with the rules
+   above. Remove `--stub` and the prebuilt stub ELFs from the profiles.
+3. Add explicit overrides and the hand-off policies.
+4. Add the SDRAM component.
+5. Add the deflate decoder, as the first component-only compressor.
+6. Measure the I-cache component for decoding from QSPI.
+7. Decide the bundle form (13.8).
