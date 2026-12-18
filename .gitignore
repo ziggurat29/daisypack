@@ -25,3 +25,5 @@ local/
 
 # Build output
 build/
+# the vended bundle (daisypack.py + profiles/); published as a release attachment
+dist/

@@ -1,76 +1,97 @@
 # Self-loading application images (daisypack)
 
-Status: **draft 0.4**, 2026-12-17. A living document for this repo
+Status: **draft 0.6**, 2026-12-17. This is a living document for this repo
 (`daisypack`, an interim name). It is revised as the implementation proves
-or disproves it.
+or disproves it. It covers the design and its reasons. The user-facing
+material is in `user-guide.md`, `stub-authoring.md` and `format.md`. The
+first supported board's specifics are in `src/stubs/daisy-seed/NOTES.md`.
 
 Each claim is marked **[verified]** (checked in source or measured, with the
 provenance in section 12), **[decided]** (a design choice), or **[open]**
 (section 10).
 
-Changes since 0.3:
-- The stub is injected by the tool, not linked into the app.
-- The output is an ELF, not a raw image.
-- The packer works per section.
-- The tool is split into a generic core, target profiles and an app config.
-- The stub brings up only what the launcher has not.
-- The QSPI wedge is handled by the profile's usable limit, not by a rule.
-- This repo is the packager's own project; draft 0.3 was a handoff note.
+Changes since 0.5:
+- This document is now platform- and project-neutral. The Daisy Seed
+  profiles, its bootloader and the libDaisy notes moved to
+  `src/stubs/daisy-seed/NOTES.md`. Notes about particular consumers left
+  the repo.
+- The stub head (a `B.N` over a magic and a header pointer) is added, and so
+  are `image_size` and `image_crc` (sections 5.2, 5.3; `format.md`).
+
+Earlier drafts:
+- **0.5:**
+  - the stub is rebased rather than position-independent;
+  - the app is never relocated;
+  - the stub ELF describes itself, and the TOML describes the board;
+  - `[reserve]` and `--dry-run`;
+  - LZ4 is hand-written and the tool uses only the stdlib;
+  - the tool is vended as a release bundle.
+- **0.4:**
+  - the stub is injected;
+  - the output is an ELF;
+  - packing is per section;
+  - the core/profile/app-config split;
+  - the stub brings up only what the launcher has not.
 
 ## 1. Purpose
 
-Let one firmware image put each of its parts where it should live:
+Let one firmware image put each of its parts where it should live, on a
+Cortex-M with little internal flash, larger external or internal RAM, and
+possibly external memory-mapped flash:
 
 - code and data that must run from RAM are copied into RAM, optionally
-  decompressed on the way (on the Daisy Seed: AXI SRAM, ITCM, DTCM, and
-  later SDRAM);
+  decompressed on the way;
 - code and assets that may stay where they are stored are executed or read
-  in place (XIP), from QSPI or internal flash, and never copied;
+  in place (XIP), and never copied;
 - the same mechanism works with or without a bootloader in front of it.
 
-The motivating target is the Daisy Seed (STM32H750: 128 KB internal flash,
-8 MB QSPI). The tool itself is meant to be generic Cortex-M. Everything
-Daisy-specific lives in Daisy target profiles (sections 4.2 and 7).
+The motivating case is firmware that does not fit the part's internal flash
+as linked: around 146 KB at `-O2` against 128 KB. Compressed and expanded
+into RAM at boot, it does fit. The second case is an app that wants
+a few hot sections in tightly-coupled RAM, while the rest stays XIP.
+
+The tool is generic Cortex-M. Everything specific to a board, its bootloader
+or its runtime library lives in that board's target profiles (section 4.2).
+The first board supported is the Daisy Seed (STM32H750).
 
 ## 2. Where the responsibility lives **[decided]**
 
 **Self-loading is a fact of the application's startup, not a bootloader
 feature.**
 - To a bootloader, a self-loading image is an ordinary XIP app: its vector
-  table and entry point are in QSPI (or internal flash), and it is started
-  like any other.
+  table and entry point are in non-volatile memory, and it is started like
+  any other.
 - The first code the image runs is a small *stub* that is part of the image.
 - The stub executes in place, puts the image's sections where they belong,
   and hands off to the application proper.
 
 Why there:
 
-- The same stub works under the stock Daisy bootloader, under an enhanced
-  one, and with no bootloader at all. A bootloader feature would cover only
-  the first two.
+- The same stub works under any bootloader that can start an XIP app, and
+  with no bootloader at all. A bootloader feature would cover only the
+  bootloaders that implement it.
 - The image format belongs to whoever builds the image. The packer runs as
   part of the app's build, so changing the format needs no bootloader
   update.
-- Stock bootloaders already in the field can boot these images
-  **[verified]** (section 7.1).
+- Bootloaders already in the field can boot these images, as long as they
+  start XIP apps. The Daisy Seed's stock bootloader does **[verified]**
+  (`src/stubs/daisy-seed/NOTES.md`).
 
-**The app does not know it is packed [decided, 0.4].** The stub is injected
-by the packer after linking (section 5). The app needs no stub object, no
-extra linker-script lines and no symbols. Its linker script only decides
-which sections run from RAM (section 3.1).
+**The app does not know it is packed [decided].** The stub is injected by
+the packer after linking (section 5). The app needs no stub object, no extra
+linker-script lines and no symbols. Its linker script only decides which
+sections run from RAM (section 3.1).
 
 What still belongs to the bootloader, which the image must respect (these
 are profile data, section 4.2):
 
 - where the app region starts and how large it may be;
-- how DFU and the SD-card path write the image (contiguous, from the region
-  start);
-- any hand-off state the app reads, such as libDaisy's backup-SRAM
-  `boot_info`.
+- how the bootloader writes the image (contiguous, from the region start);
+- any hand-off state the app reads from the bootloader.
 
-What an enhanced bootloader *may* add, purely optionally: read the header
-(section 5.3), verify CRCs before jumping, and stay in DFU if the image is
-bad. Nothing in the image requires this.
+A bootloader *may* additionally read the header (`format.md`), verify the
+image before jumping, and refuse to start a bad one. Nothing in the image
+requires this.
 
 ## 3. Image model **[decided]**
 
@@ -86,17 +107,17 @@ it already is for `.data`.
 | Section's LMA | Stub's action |
 |---|---|
 | RAM (per the profile's memory map) | copy or decompress the payload into it |
-| non-volatile (QSPI, internal flash): XIP code, assets | nothing; the bytes are programmed in place. Optionally CRC-check |
+| non-volatile: XIP code, assets | nothing; the bytes are programmed in place. Optionally CRC-check |
 | `> X AT> Y` (e.g. `.data`, `.itcm_text`) | as above, by LMA; app startup copies LMA to VMA |
 | `NOBITS` (`.bss` and friends) | nothing; app startup zeroes it |
 
-So a libDaisy `BOOT_SRAM` image is all RAM rows, and `BOOT_QSPI` is all XIP.
-Any mix is the same mechanism with more rows.
+So an app linked entirely to RAM gives only RAM rows, and an ordinary XIP
+app gives none. Any mix is the same mechanism with more rows.
 
-The packer reads **section headers, not program headers [decided, 0.4]**.
-`ld` may put several output sections in one `PT_LOAD`, so methods can be
-chosen per section only from section headers. Adjacent sections with the
-same method are merged into one row afterwards.
+The packer reads **section headers, not program headers [decided]**. `ld`
+may put several output sections in one `PT_LOAD`, so methods can be chosen
+per section only from section headers. Adjacent sections with the same
+method are merged into one row afterwards.
 
 An ELF does not record which addresses are RAM: the linker's `MEMORY` block
 is not kept. That is the first reason a target profile exists (section
@@ -110,7 +131,7 @@ copies `.data` from `_sidata`). So the two jobs are split:
 
 - **Link time (linker script): where each section runs.** A section to be
   expanded at startup is given an LMA in RAM and no flash copy, e.g.
-  `.itcm_text : { *fm_opl.o(.text*) } > ITCMRAM`. It may be selected by
+  `.itcm_text : { *dsp_core.o(.text*) } > ITCMRAM`. It may be selected by
   object file, by input-section name, or by attribute
   (`__attribute__((section(".ramfunc")))`). Everything else is linked
   normally and stays in place (XIP code, consts, assets).
@@ -127,64 +148,85 @@ Two uses of the same mechanism:
 
 | Use | Linker script | Packer |
 |---|---|---|
-| Whole app (consumer 1) | libDaisy's `BOOT_SRAM` script, **unmodified**; every section has a RAM LMA | synthesises an entry vector, compresses everything |
-| Partial (enhanced-bootloader project) | a normal XIP script plus a few `> ITCMRAM` / `> SRAM` sections | patches the app's reset vector, compresses those sections; the rest stays XIP |
+| Whole app | a script that links everything to RAM (e.g. libDaisy's `BOOT_SRAM`), **unmodified** | synthesises an entry vector, compresses everything |
+| Partial | a normal XIP script, plus a few sections in tightly-coupled or other RAM | patches the app's reset vector, compresses those sections; the rest stays XIP |
 
-## 4. The tool: core, profiles, app config **[decided, 0.4]**
+## 4. The tool: core, profiles, app config **[decided]**
 
 There are three layers, each changing for a different reason.
 
 ### 4.1 Core: generic, never knows the board
 
-- ELF reading and writing: a small struct-based reader/writer in the style
-  of `tools/dfupack.py`. It has no `pyelftools` dependency, since
-  `pyelftools` cannot write ELF anyway.
-- Classifying sections, choosing methods, compressing, laying out the
-  output, and checking it (section 6, constraints).
-- The header and table format (section 5.3), and the methods.
-- The stub's core loop (section 6), as C sources compiled into every
-  profile's stub.
+- **ELF reading and writing**, with a small struct-based reader and writer.
+  There is no `pyelftools` dependency, since `pyelftools` cannot write ELF
+  anyway.
+- **Packing:** classifying sections, choosing methods, compressing, laying
+  out the output, and checking it (section 6, constraints).
+- **Format and methods:** the header and table (section 5.3), and the
+  methods.
+  - The compressors are written into the tool (LZ4 by hand, deflate via
+    `zlib`), so it is **one Python file using only the stdlib [decided]**.
+  - Its output is therefore byte-identical on every machine.
+- **Rebasing the stub** (section 5.2): a small "touch-up linker".
+- **The stub's core loop** (section 6), as C sources in `src/stubs/common/`,
+  compiled into every profile's stub.
 
-Nothing in the core mentions Daisy, QSPI, libDaisy or `boot_info`.
+Nothing in the core names a board, a memory technology, a bootloader or a
+runtime library.
 
 ### 4.2 Target profile: facts about a chip, a board and a host
 
-These do not change from one app to the next. A profile is a TOML file
-**plus one prebuilt stub binary**. The stub is the core loop and the
-profile's hooks, built once when the tool is built. Users therefore need no
-ARM toolchain at pack time.
+These do not change from one app to the next. A profile is **a TOML file
+plus one prebuilt stub ELF** with the same base name. The stub is the core
+loop and all of the profile's hooks in one ELF, built once when the profile
+is built. Users therefore need no cross toolchain at pack time.
 
-A profile holds:
+**Each fact lives in exactly one of the two files [decided]:**
 
-- **Memory map.** Named ranges, each RAM or non-volatile. The usable limit
-  may be smaller than the part: the Daisy profiles stop QSPI short of the
-  chip's end (section 7.5).
-- **Output region.** The base and limit the packed image must fit in, e.g.
-  QSPI `0x90040000` under the stock bootloader, or `0x08000000`/128 KB with
-  no bootloader.
-- **Stub scratch.** The RAM the stub uses for its stack and any decoder
-  work area. No RAM row may load there.
-- **Host acceptance rules**, checked at pack time: for example, which ranges
-  the stock bootloader accepts for the entry vector's words 0 and 1.
-- **The stub binary**, and what its hooks do:
+- **The stub ELF describes itself.** Some facts are compiled into the stub,
+  so it would be a lie to make them editable in a TOML. They live in a
+  non-loaded `.daisypack.info` section (and symbols), and
+  `daisypack info stub.elf` prints them:
+  - the ABI (format) version;
+  - the methods it decodes;
+  - its scratch range (stack, decoder work area, any reset-trick marker),
+    where no row may load;
+  - its provenance (git hash, build date).
+- **The TOML describes the board and the host.** It holds what the stub does
+  not depend on, and stays freely editable:
+  - **Memory map.** Named ranges, each RAM or non-volatile. A usable limit
+    may be smaller than the part, to keep the image out of a hazardous or
+    reserved area.
+  - **Output region.** The base and limit the packed image must fit in,
+    e.g. a bootloader's app region, or the internal flash with no
+    bootloader.
+  - **Host acceptance rules**, checked at pack time: e.g. the address ranges
+    a bootloader accepts for the entry vector's words 0 and 1.
+  - **The default app-vectors symbol** (e.g. `g_pfnVectors`).
+  - **The stub's file name** (`stub = "<profile>.elf"`).
+
+The stub's hooks are:
   - *entry*, first thing after reset: may decide the image is already
     loaded and start the app at once (the reset-trick hand-off, section 6);
   - *bring-up*, before loading: whatever loading needs that the launcher
-    has not already done, e.g. the FMC and SDRAM for an SDRAM destination;
-  - *hand-off*, after loading: e.g. libDaisy's `boot_info` write
-    (section 8, rule 4);
-  - *failure*, if the image is bad: e.g. reset into the bootloader's DFU.
+    has not already done, e.g. an external-RAM controller for an
+    external-RAM destination;
+  - *hand-off*, after loading: e.g. writing state that the app's runtime
+    expects a bootloader to have left;
+  - *failure*, if the image is bad: e.g. reset into the bootloader's update
+    mode.
 
-**The stub brings up only what the launcher has not [decided, 0.4].**
+**The stub brings up only what the launcher has not [decided].**
 - Whatever started the stub has already set up the memory the stub runs
-  from. Under DaisyBootloader the stub executes from QSPI, so QSPI is
-  necessarily mapped.
+  from. A stub executing from external memory-mapped flash finds that flash
+  mapped.
 - A layout that needs more than the profile's stub provides is a pack-time
-  error. An example is payloads in QSPI while the stub runs from internal
-  flash with no bootloader. The stub never guesses.
-- A layout like that gets its own profile, with its own stub (section 7.4).
+  error. An example is payloads in external flash while the stub runs from
+  internal flash with nothing to map the external one. The stub never
+  guesses.
+- A layout like that gets its own profile, with its own stub.
 
-**Profiles are identities; app configs may only narrow them [decided, 0.4].**
+**Profiles are identities; app configs may only narrow them [decided].**
 - The stub binary, and therefore what is brought up, defines a profile.
   A different stub is a different profile, never an app-config override.
 - A profile may `extends = "<other>"` to share the memory map and change
@@ -211,26 +253,58 @@ verify = true
 
 [app]
 vectors = "g_pfnVectors"   # symbol; default comes from the profile
+
+[reserve]                  # ranges the app owns; the packer places nothing here
+settings = { start = 0x907F0000, size = 0x10000 }
 ```
 
 Format: TOML, read with `tomllib` (Python 3.11+ stdlib), so it adds no
 dependency.
 
+**`[reserve]` [decided].** The packer places the stub and payloads in space
+the app's own linker treated as free (section 5). If the app writes
+non-volatile memory at addresses of its own choosing, the ELF cannot reveal
+that: for example settings, sample banks or a file system. Such ranges must
+be declared here. This is narrowing, so it is allowed (section 4.2).
+Otherwise it is up to the app author to leave enough slack, and the dry run
+(section 4.4) shows where our part ends.
+
 ### 4.4 Invocation and output
 
 ```
 daisypack pack IN.elf -c app.toml -o OUT.elf      # file names from the build system
+daisypack pack IN.elf -c app.toml --dry-run       # layout only, nothing written
+daisypack info STUB.elf | OUT.elf                 # a stub's self-description, or a packed image's table
 ```
 
-**The output is an ELF [decided, 0.4]:**
+**Layout report [decided].** `--dry-run` prints the layout as if packed,
+and `--map FILE` writes the same report on a real run. The dry run fails
+exactly as a real run would: on overlap, region overflow, or a reserve hit.
+The report is in address order:
+
+```
+region     0x90040000 .. 0x907FF000   (profile daisy-seed-stock-bl)
+app XIP    0x90040000 .. 0x9006A3F0   .isr_vector .text .rodata
+stub       0x9006A3F0 .. 0x9006A5C4   daisy-seed-stock-bl.elf (abi 1, stored+lz4)
+header     0x9006A5C4 .. 0x9006A63C   4 rows
+payload    0x9006A63C .. 0x90073D10   .itcm_text lz4 18,712 -> 12,980
+...
+end        0x9007B120   used 241,952 / 8,122,368   slack 7,880,416
+reserved   settings 0x907F0000 .. 0x90800000   clear
+```
+
+(Figures are illustrative.) The app author can read off where our part ends,
+and place their own storage clear of it.
+
+**The output is an ELF [decided]:**
 
 - **Loadable content.** The `PT_LOAD` segments cover only non-volatile
   bytes:
   - the input's XIP sections, as linked;
   - one new segment holding the entry vector (if synthesised), the stub,
     the header, the table and the payloads.
-- **Flashing.** openocd, STM32CubeProgrammer, `objcopy -O ihex/binary` and
-  `tools/dfupack.py` all take it unchanged.
+- **Flashing.** Any ELF-aware flasher or debugger takes it unchanged, as
+  does `objcopy -O ihex/binary`.
 - **RAM sections** are kept in the section table as `NOBITS`. Their symbols
   and debug info stay valid, but no flasher tries to write RAM.
 - **Debugging.** `.symtab` and `.debug_*` are copied from the input, so the
@@ -244,24 +318,41 @@ Starting at the output region's base:
 base:   entry vector        either the app's own (word 1 patched) or a
                             synthesised two-word vector
         app XIP/const sections, if any (as linked)
-        stub                (prebuilt, position-independent)
+        stub                (prebuilt, rebased here by the packer;
+                             begins with the stub head)
         SLI header          (immediately after the stub)
         segment table
         payloads            (RAM-LMA sections, stored or compressed)
 ```
 
-The packer fills any gaps with `0xFF`, so DFU writes the image as one
+The packer fills any gaps with `0xFF`, so the image can be written as one
 contiguous file.
 
-### 5.1 Entry: synthesise or patch **[decided, 0.4]**
+**The app is never relocated [decided].** Nothing the app's linker placed
+moves:
+- **XIP and const sections** stay exactly where they were linked to run.
+  The one exception is the patched word 1 of the vector table (section 5.1).
+- **RAM-LMA sections** never had a non-volatile address to begin with. In an
+  all-RAM link, `.text` *loads* in RAM. The packer reads their bytes from the
+  ELF, stores them as payloads, and leaves their LMA and VMA as the linker
+  set them, so every reference in the app stays correct.
+
+The stub, header, table and payloads go **after the highest non-volatile
+byte the app occupies in the output region**, in space the app's linker
+treated as free. They avoid any `[reserve]` range (section 4.3), and must
+end within the region. So the app's link needs no `--emit-relocs` and no
+knowledge of the stub. The stub is the only code whose final address is not
+known when it is linked, so it is the only thing the packer relocates.
+
+### 5.1 Entry: synthesise or patch **[decided]**
 
 The packer decides from the input, case by case:
 
-- **Region base is free** (e.g. `BOOT_SRAM`: nothing non-volatile at all).
+- **Region base is free** (e.g. an all-RAM link: nothing non-volatile).
   - The packer writes a two-word vector at the base:
     `{ top of stub scratch, stub entry | 1 }`.
-  - The app's vector table is found from the app config or profile (the
-    symbol `g_pfnVectors` on Daisy). `app_reset` is its word 1.
+  - The app's vector table is found by symbol, from the app config or the
+    profile. `app_reset` is its word 1.
 - **Region base holds the app's vector table** (an XIP app).
   - The packer rewrites word 1 to `stub entry | 1` and stores the original
     in `app_reset`.
@@ -269,22 +360,48 @@ The packer decides from the input, case by case:
   - Word 0 stays the app's initial SP.
 - **Region base holds anything else**: a pack-time error.
 
-Either way, the bootloader sees an ordinary XIP app. Under the stock
-bootloader, word 1 lands in QSPI, which it accepts (section 7.1).
+Either way, the bootloader sees an ordinary XIP app with its entry in the
+output region.
 
 Faults during the stub go to the app's vector table in the patched case.
 Those handlers may live in RAM that is not loaded yet. Accepted: the stub
 runs with interrupts masked, and a fault there is already fatal.
 
-### 5.2 Stub binary **[decided, 0.4; build method open]**
+### 5.2 Stub ELF and rebasing **[decided]**
 
-- The stub is position-independent. It locates the header PC-relatively, as
-  the bytes that immediately follow its own end, so the packer patches
-  nothing inside it.
-- It has no `.data` and no `.bss`. On entry it sets MSP to its scratch
-  stack, so it never depends on the app's word 0.
-- Being prebuilt per profile, it carries the profile's hooks and only the
-  decoders that profile enables.
+The stub is an ordinary ELF, linked at address 0 with `--emit-relocs`
+(`-q`), and the packer rebases it to its final address. This is the
+"touch-up linker" part of the tool. Position-independent code was
+considered and rejected: it is fiddly with GCC on Thumb, because function
+pointers, switch tables and literal pools can all carry absolute addresses.
+
+The contract, checked by the packer (details in `stub-authoring.md`):
+
+- **Shape.** One loadable segment holding all of `.text` and `.rodata`. No
+  `.data`, and no `.bss` (scratch is declared, not allocated). Linked at 0.
+- **Relocations.** The packer adds the final base to every `R_ARM_ABS32`
+  target. Relocations that are PC-relative within the stub (`R_ARM_THM_CALL`,
+  `R_ARM_THM_JUMP*`, `R_ARM_THM_PC*`, `R_ARM_REL32`, ...) already hold, and
+  are left alone. Any other relocation type, or one that refers outside the
+  stub, makes the packer refuse the stub rather than guess.
+- **Head.** The entry begins with a fixed head:
+  - a `B.N` over a small block, whose offset gives the head's length;
+  - a magic number;
+  - a pointer to the SLI header, which holds the only format version.
+
+  Readers that do not run the stub can therefore find the header from
+  word 1 of the vector alone (`format.md` section 1). `common/` emits the
+  head; authors never write it.
+- **Symbols:**
+  - `daisypack_entry`: the reset entry (Thumb), 4-byte aligned, at the head.
+  - `daisypack_end`: the stub's end. The header is placed exactly here, and
+    the stub finds it through this symbol, which the packer relocates like
+    any other.
+- **`.daisypack.info`:** the self-description (section 4.2). It is not
+  loaded and is not copied into the output's loadable bytes.
+- **Behaviour.** On entry the stub sets MSP to its scratch stack, so it never
+  depends on the app's word 0. It carries all of the profile's hooks, and
+  only the decoders that profile enables.
 
 ### 5.3 Header and table
 
@@ -300,7 +417,29 @@ Header (little-endian, all fields naturally aligned):
 | `flags` | u32 | reserved, 0 |
 | `seg_count` | u16 | rows in the segment table |
 | `seg_size` | u16 | bytes per row |
+| `image_size` | u32 | bytes of the whole image, from the region base to the end of the last payload |
+| `image_crc` | u32 | CRC-32 over those `image_size` bytes, with `image_crc` and `table_crc` read as 0 |
 | `table_crc` | u32 | CRC-32 over header (this field 0) + table |
+
+CRC-32 is the standard reflected IEEE variant, as `zlib.crc32` computes it
+**[decided]**.
+
+**Whole-image check [decided].** `image_size` and `image_crc` cover
+everything the image owns, XIP parts and `0xFF` fill included, not only the
+loaded rows. They are for readers that check before running, such as a
+verifying bootloader (`format.md`). The stub does not check them by default.
+
+The two CRCs would otherwise depend on each other: the image contains the
+header, and the header contains `image_crc`. So the packer computes them in
+this order:
+1. `image_crc`, with both CRC fields 0;
+2. then `table_crc`, with `image_crc` filled in and `table_crc` 0.
+
+A verifier of `image_crc` zeroes both fields.
+
+The packer refuses any `[reserve]` range that intersects the image span. A
+reserved range is one the app writes at run time, which would break
+`image_crc`.
 
 Segment row:
 
@@ -321,9 +460,8 @@ Otherwise XIP content is absent from the table.
 
 ## 6. Stub behaviour **[decided]**
 
-1. Starts as any launcher hands over: clocks at reset values (64 MHz HSI on
-   the H7), caches off, MPU off, interrupts masked. Sets MSP to its scratch
-   stack.
+1. Starts as a launcher typically hands over: clocks at reset values, caches
+   off, MPU off, interrupts masked. Sets MSP to its scratch stack.
 2. Runs the profile's *entry* hook (usually empty). If it reports the image
    already loaded, skips to step 8.
 3. Runs the profile's *bring-up* hook (often empty).
@@ -335,18 +473,19 @@ Otherwise XIP content is absent from the table.
 
    then verifies if the row is flagged.
 6. `DSB`, `ISB`. Undoes anything the stub changed that the app's startup
-   assumes is at reset values: clocks, caches. A destination's bring-up, such
-   as the FMC, stays up.
-7. Runs the profile's *hand-off* hook (e.g. libDaisy's `boot_info`). The
-   hook may also not return (the reset trick, below).
+   assumes is at reset values: clocks, caches. A destination's bring-up,
+   such as an external-RAM controller, stays up.
+7. Runs the profile's *hand-off* hook. The hook may also not return (the
+   reset trick, below).
 8. Sets `VTOR = app_vectors` and `MSP = app_vectors[0]`, then branches to
    `app_reset`. The app runs its normal startup on a near-reset chip.
 
-**Reset-trick hand-off** (the stock bootloader's own method, section 7.1).
+**Reset-trick hand-off.** Some bootloaders start apps this way.
 This lives entirely in a profile's stub; the core loop and the packer know
-nothing of it **[decided, 0.4]**:
-- **Hand-off hook (step 7).** Writes a "jump" marker to backup SRAM, cleans
-  the D-cache, and resets. It does not return.
+nothing of it **[decided]**:
+- **Hand-off hook (step 7).** Writes a "jump" marker to memory that survives
+  a reset (e.g. backup SRAM), cleans the D-cache, and resets. It does not
+  return.
 - **Entry hook (step 2).** On the next boot, it sees the marker, clears it,
   and reports "already loaded". The core loop then goes straight to step 8
   before touching anything else. RAM survives a system reset, so the loaded
@@ -354,142 +493,57 @@ nothing of it **[decided, 0.4]**:
 - **What it buys.** A stub that sped itself up (PLL, caches) does not have to
   undo that in step 6: the reset does it.
 - **Packer's part.** Only the generic constraint: the marker's location is
-  part of the profile's stub scratch, so no row may load there.
+  part of the stub's scratch, so no row may load there.
 - **Where it is valid.** Only in profiles with **no** bootloader. Under a
   bootloader, the bootloader runs first after the reset, and nothing
   establishes that it leaves the loaded RAM intact.
-- **Default.** Explicit undo (step 6) is the default **[decided, 0.4]**. A
-  profile adopts the reset trick only once it has been measured on hardware.
+- **Default.** Explicit undo (step 6) is the default **[decided]**. A profile
+  adopts the reset trick only once it has been measured on hardware.
 
 Constraints the packer checks, so the stub need not:
 
 - no RAM row overlaps the stub's scratch, or another row;
 - every row lies within the profile's usable memory map;
-- the whole image fits the output region;
-- the entry vector passes the profile's host acceptance rules.
+- the whole image fits the output region, and touches no `[reserve]` range;
+- the entry vector passes the profile's host acceptance rules;
+- every row's method is one the stub declares it decodes. The stub still
+  treats an unknown method byte as a bad image (failure hook), but only as a
+  defensive check.
 
-## 7. Daisy Seed profiles
+## 7. Board profiles
 
-### 7.1 `daisy-seed-stock-bl`: stock Daisy bootloader **[verified]**
+Each board's profiles, hooks and notes live with its stub, in
+`src/stubs/<board>/`. The design above does not depend on any of them.
 
-From `shared/bootloader.cpp` at `9ff7783`:
+- **Daisy Seed (STM32H750):** `src/stubs/daisy-seed/`. Its profiles are
+  `daisy-seed-stock-bl` (under the stock Daisy bootloader, in QSPI) and
+  `daisy-seed-no-bl` (internal flash, no bootloader). Its `NOTES.md` covers
+  the bootloader's behaviour, the QSPI usable limit, and notes for libDaisy
+  apps.
+- **Generic Cortex-M:** `src/stubs/template/`. It has empty hooks, and is
+  the starting point for a new board.
 
-- **Acceptance.** It accepts an image if word 0 (SP) is not in QSPI,
-  internal flash or an invalid address, and word 1 (entry) is in AXI SRAM or
-  QSPI. A synthesised vector (SP in stub scratch, entry in QSPI) passes, and
-  so does a patched XIP vector.
-- **QSPI entry.** If the entry is in QSPI it does **no copy**. It resets,
-  sets QSPI up in memory-mapped mode, and jumps with clocks at reset values.
-  That is the state section 6 assumes.
-- **AXI SRAM entry.** If the entry is in AXI SRAM, it copies a fixed 480 KB
-  from QSPI into SRAM, whatever the image's size. Self-loading images
-  therefore always use a QSPI entry.
+## 8. Notes for applications
 
-The profile's data:
-- output region: `0x90040000` up to the usable QSPI limit (section 7.5);
-- bring-up: none;
-- hand-off: none (the bootloader has written `boot_info`);
-- failure: `boot_info.status = INF_TIMEOUT` and reset, i.e. stay in DFU
-  (section 8, rule 3).
+These are not checked by the tool:
 
-### 7.2 `daisy-seed-no-bl`: no bootloader
-
-- Output region: internal flash, `0x08000000`, 128 KB.
-- QSPI is not set up. Any row whose `src`, or any XIP content, is in QSPI is
-  therefore a pack-time error here (section 4.2).
-- Bring-up: none.
-- Hand-off: the `boot_info` write (section 8, rule 4).
-- Failure: system ROM DFU, or halt with an LED code.
-
-Consumer 1's first use fits here: one LZ4 or deflate row into AXI SRAM, and
-everything else in internal flash.
-
-### 7.3 Enhanced bootloader
-
-As 7.1. The bootloader may additionally check the header (section 2).
-
-### 7.4 Later: split and SDRAM profiles **[open]**
-
-These are deferred until a consumer needs them and they are tested on
-hardware:
-- **`daisy-seed-no-bl-qspi`** (working name). The stub runs from internal
-  flash and its bring-up hook initialises QSPI memory-mapped mode, so that
-  payloads and XIP assets can live in QSPI with no bootloader.
-- **An SDRAM destination**, either a variant of an existing profile or a
-  hook option. The stub's bring-up starts the FMC and SDRAM. libDaisy's own
-  SDRAM init will then run again on live hardware **[open: check harmless
-  on hardware]**.
-
-### 7.5 QSPI usable limit
-
-- **The tail.** The Daisy profiles declare QSPI usable only up to a limit
-  short of the chip's end (`0x90800000`). The packer never places anything
-  in the tail, and rejects an input whose XIP sections reach into it.
-- **Why.** This keeps the packed image clear of the end-of-device behaviour
-  behind ES0392 erratum 2.7.5. That behaviour was measured in
-  daisyseed3libtest001 (items 1, t9, t10): speculative and return fetches
-  from code in the last 4 KiB.
-- **The app's share.** Protection at run time (the MPU guard) is the app's
-  and libDaisy's business, and is fixed there. The stub executes near the
-  region base and reads its payloads sequentially, well inside the image.
-- **Size [open]:** set it from those measurements, rather than from memory.
-
-## 8. Notes for libDaisy applications
-
-These are not checked by the tool. Mixed XIP and RAM layouts make them
-relevant.
-
-1. **libDaisy initialises QSPI again when the vector table is not in QSPI**
-   **[verified]**. `DaisySeed::Init()` calls `qspi.Init()` unless `SCB->VTOR`
-   is in QSPI. After the stub hands off to a vector table in RAM, QSPI is
-   reconfigured during `DaisySeed::Init()`. While that runs, nothing may
-   execute or read in place from QSPI, including `DaisySeed::Init()` itself
-   and any interrupt handler. Alternatively, keep the app's vector table in
-   QSPI so that the reinit is skipped.
-2. **Writing to QSPI leaves memory-mapped mode.** Erases and programs
-   (settings, banks) switch QSPI to indirect mode.
-   - During that time no XIP code may run and no XIP asset may be read.
-   - The write path, and every interrupt handler that may run during it,
-     must live in RAM; or interrupts must be masked.
-   - Failing this is a hard fault that appears only when saving.
-
-   After writing, invalidate the D-cache over the written range before
-   reading it through the mapping, if the window is cacheable.
-3. **Recovery path.** Under a bootloader, the stub's failure hook is the
-   equivalent of libDaisy's `ResetToBootloader(DAISY_INFINITE_TIMEOUT)`:
-   write `boot_info.status = INF_TIMEOUT` to backup SRAM and reset. Every
-   reset also passes through the bootloader's DFU window, so a broken stub
-   never bricks the board under 7.1.
-4. **libDaisy believes a bootloader exists whenever the app runs from RAM**
-   **[verified in source; effect not measured]**.
-   - **What libDaisy does.** `DaisySeed::Init()` reads
-     `System::GetBootloaderVersion()`. That returns `NONE` only if
-     `SCB->VTOR` is in internal flash. Otherwise it reads
-     `boot_info.version` from backup SRAM (`.backup_sram`, `0x38800000`).
-   - **With and without a bootloader.** Under a Daisy bootloader that word
-     holds `v6_1`, written by the bootloader on every boot. With **no**
-     bootloader nothing writes it, and after power-on it may well read `0`,
-     which is `Version::LT_v6_0`.
-   - **The effect.** With `LT_v6_0`, and VTOR not in internal flash,
-     `DaisySeed::Init()` sets `syscfg.skip_clocks = true`. The app then
-     keeps the reset clocks (64 MHz HSI), so audio and USB timing would be
-     wrong. It also skips the LED, test-point and SDRAM init.
-   - **Fix: the no-bootloader profile's hand-off hook** does what the
-     bootloader's `startup_process()` does:
-     - enables backup-SRAM access (`PWR->CR1 |= DBP`, BKPRAM clock on);
-     - writes `boot_info.version = v6_1` (value `3`);
-     - writes `boot_info.status = INVALID` (`0`).
-   - **Reference values**, from `src/sys/system.h`:
-     - layout: `{ u32 status; u32 data; u32 version; }`;
-     - status: `INVALID 0`, `JUMP 0xDEADBEEF`, `SKIP_TIMEOUT 0x5AFEB007`,
-       `INF_TIMEOUT 0xB0074EFA`;
-     - version: `LT_v6_0 0`, `NONE 1`, `v6_0 2`, `v6_1 3`.
-   - **Consequence.** In that profile, `ResetToBootloader(DAISY...)` just
-     resets into the stub, which is harmless.
+- **Read-in-place hazards.** Anything that reconfigures or writes the
+  non-volatile memory the app executes from (or reads assets from) must not
+  run from it. Interrupt handlers that may fire meanwhile must not either.
+  This was true before packing, but mixed XIP and RAM layouts make it easier
+  to get wrong.
+- **Run-time writes.** Ranges the app writes at run time must be declared in
+  `[reserve]` (section 4.3).
+- **Runtime assumptions about the launcher.** A runtime library may infer
+  things from where the vector table is, or from state a bootloader is
+  expected to leave. The profile's hand-off hook is where such expectations
+  are met. For an example, see the libDaisy notes in the Daisy Seed's
+  `NOTES.md`.
 
 ## 9. Compression **[verified figures; choice open]**
 
-Measured on consumer 1's `-O2` `BOOT_SRAM` image (145,944 B), 2026-12-17:
+Measured on a 145,944 B Cortex-M7 firmware image (`-O2`, Thumb-2, mixed C
+and C++ with HAL and DSP code), 2026-12-17:
 
 | Method | Stored | Ratio | Decoder (literature) |
 |---|---|---|---|
@@ -504,90 +558,110 @@ Default plan: LZ4 first (smallest decoder, fastest to bring up), with
 deflate as the second method. The method byte keeps both available per
 section. The decoders a profile's stub includes are part of that profile.
 
+**Both LZ4 sides are ours [decided]:**
+- **The compressor** is hand-written in `daisypack.py`, not the `lz4`
+  package. LZ4's block format is fixed, so the stub's decoder would accept
+  any correct encoder's output, and a mismatch is not the risk. What the
+  package would cost is reproducibility: the same ELF would pack to different
+  bytes depending on whether it happened to be installed.
+- **The decoder** is hand-written in `src/stubs/common/`.
+- **If the ratio trails HC-12 too far** (110,929 B above), the fix is a
+  better match search in our compressor, not a dependency.
+- **Deflate** uses `zlib` on the host (stdlib), and a decoder from `libs/` on
+  the stub side when it is added.
+
 ## 10. Open questions
 
-- **Decompression time** at reset clocks, from QSPI and from internal flash.
-  Is the I-cache needed, or is the stub fast enough without it? (Not
-  measured.)
-- **Stub PIC build.** A candidate check: link the stub at two bases and
-  require identical bytes. Also needed: how the core loop and hooks are
-  combined per profile.
+- **Decompression time** at reset clocks, and whether the stub should
+  enable the I-cache. This is a per-board measurement.
+- **Stub build details**: how `common/`'s make fragment combines the core
+  loop, the decoders and a board's hooks into one ELF per profile; and how
+  `.daisypack.info` is laid out.
+- **Our LZ4 compressor's ratio** against HC-12, on the image of section 9.
+- **First-fit placement** into gaps between XIP sections, rather than
+  strictly after the last one.
 - **Deflate work area**: its size, and whether it is stack or a declared
   scratch range.
-- **CRC-32**: a software table, or the H7's hardware CRC unit (the stub runs
-  before any HAL init). Hardware CRC would be a profile matter.
-- **Cacheability of the QSPI window** under this libDaisy's MPU
-  configuration. Section 8, rule 2's invalidate depends on it.
-- **The largest app** the stock bootloader's DFU and SD paths accept in QSPI.
-- **The size of the QSPI tail** (section 7.5).
+- **CRC-32 implementation in the stub**: a software table, a bitwise loop,
+  or a board's hardware CRC unit (a profile matter).
 - **A "leave stored at its flash LMA" option** (`AT> FLASH`) for very small
   RAM sections, where a table row costs more than it saves.
 - **The output ELF's section table**: whether the stub, header and payloads
   get named sections (e.g. `.daisypack`) for tools like `size`.
 
-## 11. Project and consumers
+Board-specific open questions are in each board's `NOTES.md`.
 
-### 11.1 Project
+## 11. Project
 
-This repo (`daisypack`) is the packager's own project. It holds:
-- the spec;
-- the core (Python);
-- the stub sources and the prebuilt stubs per profile;
-- the profiles;
-- host-side tests and target test apps.
+### 11.1 Repo and bundle
 
-It is developed and proven here, with its own test apps. Consumers use it
-unmodified, as a submodule under `3rdpty/`. During co-development, a
-consumer can point a path variable (e.g. `DAISYPACK_DIR ?= 3rdpty/daisypack`)
-at the sibling working copy instead.
+This repo (`daisypack`) is the packager's own project. It is developed and
+proven here, with its own test apps.
 
-Host requirements: Python 3.11+ (for `tomllib`), and the `lz4` package (for
-LZ4 HC). `zlib` is in the stdlib.
+**The repo and the vended bundle differ [decided].** Users do not take this
+repo. They take the **bundle**: one script, plus a TOML and a stub ELF per
+profile.
 
-Known consumers:
+```
+daisypack.py
+profiles/
+  daisy-seed-stock-bl.toml   daisy-seed-stock-bl.elf
+  daisy-seed-no-bl.toml      daisy-seed-no-bl.elf
+```
 
-1. **daisyseed3usbaudiotoy** (where this design started). The goal is a
-   main-flash-only image, without the Daisy bootloader. It uses libDaisy's
-   `BOOT_SRAM` link unmodified; the whole app is one (or a few) compressed
-   rows; profile `daisy-seed-no-bl`.
-2. **Enhanced DaisyBootloader**: wants the partial/XIP form (profile
-   `daisy-seed-stock-bl`, or an enhanced-bootloader variant of it).
+- **How it is published.** The bundle is built into `dist/` (gitignored) and
+  attached to a GitHub release, once its stubs have been verified on
+  hardware. No prebuilt binaries are committed. Each stub records its own
+  git hash in `.daisypack.info`, so a file can always be traced to its
+  source.
+- **How users take it.** They vendor the bundle into their own tree. During
+  co-development, a project can point a path variable (e.g.
+  `DAISYPACK_DIR`) at this repo's local `dist/` instead.
 
-### 11.2 Facts about consumer 1, for when it integrates
+Repo layout:
 
-- **Build.** `./build.sh` runs `make` inside the `ds3-arm` Docker container
-  (arm-none-eabi-gcc 14.2.1). The packer needs Python 3.11+ and `lz4`.
-  Either add those to the container, or run the packing step on the host
-  after the container build.
-- **Makefile hooks.** The app's Makefile includes libDaisy's
-  `core/Makefile`. That honours `LDSCRIPT ?=` and `APP_TYPE ?=`, so a
-  consumer can supply its own linker script without editing libDaisy.
-  libDaisy is at `04d73e8` (ziggurat29 fork, `integration` branch).
-- **Optimisation pitfall, measured.** An `OPT=-Os` on the make command line
-  overrides target-specific `OPT` assignments for individual objects. Set
-  the global `OPT` inside a makefile instead.
-- **Image layout** under today's `BOOT_SRAM` link, from
-  `build/ds3usbaudiotoy.map`:
-  - `.isr_vector` + `.text` at `0x24000000` (0x235e0 B);
-  - `.data` 0x404 B (VMA DTCM `0x20000000`, LMA in SRAM at `0x24023614`);
-  - `.bss` 0xc650 B in DTCM;
-  - `.sram1_bss` 16 KB at `0x30000000` (D2, the MPU's 32 KB non-cacheable
-    region; DMA buffers).
+```
+src/
+  tool/daisypack.py      the tool; developed as one file, so vending it is a copy
+  stubs/
+    common/              stub SDK: core loop, sli.h, hook interface, LZ4
+                         decoder, linker-script template, make fragment
+    template/            minimal generic Cortex-M stub, empty hooks: where
+                         stub authors start
+    daisy-seed/          hooks.c, profiles/*.toml, Makefile, NOTES.md
+libs/                    third-party submodules (CMSIS, a deflate decoder)
+tests/
+  host/                  pack + reference unpack, native decoders, output ELF
+  apps/                  target test apps, one per code path
+docs/
+  self-loading-image.md  this design
+  user-guide.md          using the tool
+  stub-authoring.md      the stub contract; writing and building a stub
+  format.md              header and table spec, for readers of packed images
+tools/                   dev helpers
+```
 
-  Every loadable section has a RAM LMA, so the whole image packs. The region
-  base is free, so the entry vector is synthesised (section 5.1).
-- **Startup.** libDaisy's `core/startup_stm32h750xx.s`: `Reset_Handler` is
-  `.weak`. It copies `.data` from `_sidata`, zeroes `.bss`, then calls
-  `SystemInit`, `__libc_init_array` and `main`.
-- **Largest objects** (text+rodata, `-O2`): `fm_opl.o` 18.7 KB,
-  `fm_synth.o` 9.4 KB, HAL RCC-ex 6.9 KB, HAL DMA 5.7 KB, default bank
-  4.7 KB. The hot per-sample code is the FM core (`fm_opl.c`, `fm_op.c`,
-  `fm_env.c`).
-- **Flashing internal flash** is done over SWD with STM32CubeProgrammer, with
-  no external loader (`flash.sh` has the CLI invocations for QSPI). This
-  erases the Daisy bootloader; `./flash.sh boot` restores it.
+**Stub directories are self-contained [decided].** Each depends only on
+`stubs/common/` and `libs/`, never on another board's directory. Supporting a
+new board means copying `template/`, writing its `hooks.c` and profile TOMLs,
+and running `make`. This repo builds the Daisy Seed stubs. Other boards'
+stubs are their authors' to build.
 
-### 11.3 Suggested first test plan
+**Host requirement:** Python 3.11+ (for `tomllib`), and nothing else.
+
+**Test inputs [decided].** No third-party or consumer app ELFs are committed.
+The host tests use ELFs built from `tests/apps/`. Those apps are written to
+exercise each code path:
+- all in RAM;
+- mixed XIP + RAM sections;
+- a patched vector;
+- `[reserve]` ranges;
+- each method.
+
+Tests may optionally also run against an external ELF named by an
+environment variable, and are skipped when it is not set.
+
+### 11.2 Suggested first test plan
 
 1. Host only: pack an ELF, unpack it with a Python reference unpacker, and
    compare every RAM-LMA section byte for byte with the input ELF.
@@ -596,17 +670,19 @@ Known consumers:
 3. Host only: check the output ELF. `readelf` and `objcopy -O binary` should
    accept it, and the `PT_LOAD` segments should cover exactly the
    non-volatile bytes.
-4. Target, smallest app: blink from AXI SRAM, packed with
-   `daisy-seed-no-bl`. Then the same app with `daisy-seed-stock-bl` under the
-   stock bootloader.
-5. Target: a mixed app (XIP code + an ITCM section + a QSPI asset) under the
-   stock bootloader, with a patched entry vector. Check section 8's rules 1
-   and 2 deliberately.
-6. Measure the stub's time from reset to `main` (GPIO toggle + scope, or the
+4. Host only: rebase a stub ELF to two different bases. Each result must
+   match what `ld` produces when the stub is linked at that base directly.
+5. Target, smallest app: blink from RAM, packed for a no-bootloader profile.
+   Then the same app under a bootloader profile.
+6. Target: a mixed app (XIP code + a tightly-coupled-RAM section + an XIP
+   asset), with a patched entry vector. Exercise the read-in-place hazards
+   of section 8 deliberately.
+7. Measure the stub's time from reset to `main` (GPIO toggle + scope, or the
    DWT cycle counter), with and without the I-cache.
-7. Consumer 1: the real app, then the audio/USB regression in its README.
 
-### 11.4 Reproducing the compression figures
+### 11.3 Reproducing the compression figures
+
+The `lz4` package here is for measurement only; the tool does not use it.
 
 ```python
 import sys, zlib, lzma, lz4.block
@@ -621,23 +697,6 @@ print(len(d), len(z.compress(d) + z.flush()),
 
 ## 12. Provenance
 
-- Stock bootloader behaviour: `ziggurat29/DaisyBootloader` at
-  `9ff7783df67c6b234a81d2052a47a4c772ef270c`:
-  - `shared/bootloader.cpp`: `startup_process`, `FillTargetMemory`,
-    `LoadProgramAndJump`;
-  - `shared/bootloader.h`: `SRAM_SPACE` 512 KB, `PROGRAM_SPACE` = SRAM +
-    64 KB ITCM.
-- libDaisy QSPI reinit: `3rdpty/libDaisy/src/daisy_seed.cpp`,
-  `DaisySeed::Init()` (`if(memory != System::MemoryRegion::QSPI)
-  qspi.Init(...)`).
-- Internal-flash fit for consumer 1 (`APP_TYPE=BOOT_NONE`), 2026-12-17:
-
-  | Build | Size | Fit in 128 KB |
-  |---|---|---|
-  | all `-O2` | 146,096 B | 15,024 B over |
-  | `-Os`, FM core at `-O2` | 132 KB | 4,096 B over |
-  | all `-Os` | 127,272 B | fits, 97.1% |
-- Compression figures: Python `zlib`, `lzma` and `lz4` 4.4.5, run on
-  consumer 1's `build/ds3usbaudiotoy.bin`.
-- QSPI end-of-device behaviour (section 7.5): daisyseed3libtest001 commits
-  `8724790` (item 1, ES0392 2.7.5), `c1d6b83` and `72b19e0` (t9, t10).
+- Compression figures (section 9): Python `zlib`, `lzma` and `lz4` 4.4.5,
+  run on the raw `.bin` of the image described there, 2026-12-17.
+- Board-specific facts are cited in each board's `NOTES.md`.
