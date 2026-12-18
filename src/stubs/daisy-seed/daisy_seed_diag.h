@@ -56,6 +56,48 @@
 #define DS_SCB_CPACR 0xE000ED88u
 #define DS_CPACR_CP10_CP11_FULL (0xFu << 20)
 
+/* L1 caches (experiment variants) */
+#define DS_SCB_CCR 0xE000ED14u
+#define DS_SCB_CCR_DC (1u << 16)
+#define DS_SCB_CCR_IC (1u << 17)
+#define DS_SCB_CCSIDR 0xE000ED80u
+#define DS_SCB_CSSELR 0xE000ED84u
+#define DS_SCB_ICIALLU 0xE000EF50u
+#define DS_SCB_DCISW 0xE000EF60u
+#define DS_SCB_DCCISW 0xE000EF74u
+/* CCR as the launcher left it, for the restore at hand-off. */
+#define DS_CACHE_CCR_SAVE DS_REG32(0x38800FECu)
+
+/* Test variants (DS_SIM_LAUNCHER_CACHES): poison the first 128 KiB of AXI
+ * SRAM, where the self-test and real apps load. */
+#define DS_SIM_POISON_BASE 0x24000000u
+#define DS_SIM_POISON_WORDS (0x20000u / 4u)
+#define DS_SIM_POISON 0xDEADBEEFu
+
+/* Probe (experiment variants): registers saved at stub entry, in order,
+ * from DS_PROBE_ADDR. */
+#define DS_PROBE_ADDR 0x38800F00u
+#define DS_PROBE_REGS                                                         \
+    {                                                                         \
+        0x58024400u, /* RCC_CR */                                             \
+        0x58024410u, /* RCC_CFGR (SWS: system clock source) */                \
+        0x58024418u, /* RCC_D1CFGR (core and AHB prescalers) */               \
+        0x58024428u, /* RCC_PLLCKSELR */                                      \
+        0x5802442Cu, /* RCC_PLLCFGR */                                        \
+        0x58024430u, /* RCC_PLL1DIVR */                                       \
+        0x5802444Cu, /* RCC_D1CCIPR (QSPI kernel clock source) */             \
+        0x52002000u, /* FLASH_ACR (wait states) */                            \
+        0xE000ED14u, /* SCB_CCR (caches) */                                   \
+        0xE000ED94u, /* MPU_CTRL */                                           \
+        0x52005000u, /* QUADSPI_CR (prescaler) */                             \
+        0x52005004u, /* QUADSPI_DCR */                                        \
+        0x52005014u, /* QUADSPI_CCR (mode) */                                 \
+        0x58024818u, /* PWR_D3CR (VOS) */                                     \
+        0x58024434u, /* RCC_PLL1FRACR */                                      \
+        0x58024438u, /* RCC_PLL2DIVR */                                       \
+    }
+#define DS_PROBE_COUNT 16u
+
 /* DWT cycle counter */
 #define DS_DEMCR 0xE000EDFCu
 #define DS_DEMCR_TRCENA (1u << 24)

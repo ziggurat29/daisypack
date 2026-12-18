@@ -12,7 +12,9 @@ provenance in section 12), **[decided]** (a design choice), or **[open]**
 
 Pending for 0.7: section 13 proposes assembling the stub at pack time from
 a library of components, chosen by per-platform logic. It is under review
-and not yet implemented.
+and not yet implemented. Section 13.11 adds sources (for example an SD card)
+as a later extension of it. Section 13.12 records how the format could
+serve a resident loader that runs apps from a file system on board flash.
 
 Changes since 0.5:
 - This document is now platform- and project-neutral. The Daisy Seed
@@ -983,6 +985,51 @@ policies, chosen by the platform module, and overridable in the app config:
 have handlers for what it leaves running. `restore` with no bootloader,
 which there equals the reset state.
 
+### 13.6a The stub is transparent; deviations are declared **[proposed]**
+
+Interrupts are one case of a general rule. The app should start as if the
+launcher had jumped to it directly, so the stub leaves the processor state
+it found. The exceptions are the things the platform changes deliberately,
+and each of those is declared, not hidden.
+
+All of this lives in the platform module and its components. The core
+never knows what a cache or a clock is. It is overridable in the app
+config, as hand-off policies are.
+
+What each piece of state gets:
+- **Restored:** state the stub changes only to load faster or more safely,
+  for example the cache enables or PRIMASK.
+- **Left changed, and declared:** state the app's startup is known to rely
+  on a launcher for, or that a loaded row needs. Each component declares
+  this in its metadata (for example `leaves = ["d2sram-clocks"]`), and the
+  report lists it. On Daisy, today, that means:
+  - the D2 SRAM clocks;
+  - FPU access with no bootloader, because libDaisy's BOOT_APP startup
+    skips SystemInit;
+  - backup SRAM write access, for boot_info and the diag words.
+- **Set for the app:** what any launcher sets, the vector table address
+  and the stack pointer.
+
+**Cache maintenance is not a policy.** On a core with caches, the hand-off
+always does it, whatever the enables were at entry or will be after:
+1. Clean and invalidate the D-cache, if it is on.
+2. Invalidate the I-cache.
+3. Barrier, then jump.
+
+Loading only to RAM does not remove the need. The write-back D-cache can
+hold the loaded bytes, but the app's instruction fetches, its DMA, and a
+CMSIS `SCB_EnableDCache` (which invalidates) all see memory, not the cache.
+
+On Daisy this is measured. A negative-control stub that skips the
+maintenance, under a simulated launcher that left both caches on, fails
+the self-test. The same stub with the maintenance passes. See the Daisy
+NOTES.md, section 8.
+
+Turning caches on *during* the load is a separate matter: an ordinary
+component with a large effect (983 ms to 14 ms from QSPI on Daisy). It is
+on by default where the platform logic chooses, and the user can switch it
+off.
+
 ### 13.7 Report and traceability
 
 - **The report.** `--dry-run` and real runs both list the stub as built:
@@ -1040,3 +1087,183 @@ The number of possible stubs grows quickly, so testing is per part:
 5. Add the deflate decoder, as the first component-only compressor.
 6. Measure the I-cache component for decoding from QSPI.
 7. Decide the bundle form (13.8).
+
+Sources (13.11) come after all of these.
+
+### 13.11 Sources: where the stored bytes come from **[proposed; later]**
+
+Status: proposed 2026-12-18, so that the steps above leave room for it. It
+is to be built after them.
+
+Today every row's bytes are read through a pointer, from memory-mapped
+flash. That is one **source**, and it costs no code. A source is a second
+axis next to the decoders: a decoder says how the bytes are encoded, and a
+source says where they are read from. The first non-trivial source in mind
+is an **SD card** (on the STM32H7, the SDMMC peripheral).
+
+**Why.** Many apps run entirely from RAM, so they have nothing to execute
+in place. For those, flash only has to hold the stub, and the rest can come
+from a card. XIP then becomes a per-row design decision by the app, not a
+fact of the board:
+- a row the app wants in place stays in memory-mapped flash;
+- every other row may come from the card.
+
+The packer refuses an `xip` row that the config assigns to a block source.
+
+**Shape, in component terms.**
+- A source component provides a read function, `read(offset, dst, len)`,
+  for a named source. Memory-mapped flash stays the built-in default, and it
+  needs no component.
+- A row records which source its bytes come from. That costs a few bits of
+  the row's spare fields, or a per-source table in the header. This is a
+  format change, so it needs a format version step.
+- The platform logic pulls a source in when a row uses it, as it does for
+  decoders. The source then requires its own bring-up (peripheral clock,
+  pins, card init) through the usual `requires`.
+
+**Where encoded data goes before decoding.** A block source cannot be read
+through a pointer. The choices are:
+- **stored rows:** read straight into the destination;
+- **compressed rows:**
+  - into a staging buffer: free RAM that the packer already knows about,
+    a D2 bank, or SDRAM;
+  - into the tail of the destination, decoding in place with a safety
+    margin (LZ4 allows this);
+  - through a streaming decoder.
+
+The packer chooses per row and reports the choice. It refuses when no
+choice fits.
+
+**Two forms, to decide at that time [open]:**
+- **App-bound.** `pack` writes two outputs: a small flash image (stub,
+  header, table, and any XIP rows) and a payload file for the card. The
+  image CRC binds them, so the stub refuses a card file that is not its
+  own. This stays within daisypack's scope as a post-link packer.
+- **Loader-bound.** One resident loader in flash loads any packed image
+  from the card, which makes it a small bootloader or OS. That is a
+  different product. The image format could still be what such a loader
+  reads.
+
+**Questions for that time [open]:**
+- **DMA reach.** The SD controller's DMA may not reach every RAM bank
+  (tightly coupled memory especially). Rows there need polled reads or a
+  bounce buffer. Measure this per chip.
+- **Card layout.** A file system (read-only FAT; ChaN's FatFs has a
+  permissive licence), or a raw partition or offset with no file system.
+- **Cost.** The stub grows by the driver and any file system. Card init
+  adds time to every boot. Both go in the report.
+- **Failure policy.** No card, the wrong file, or a read error. This goes
+  to the platform's `failure` component, as today.
+- **Overlap.** Compare it with what a platform's own bootloader already
+  does from a card, so it adds something rather than duplicating.
+
+### 13.12 A file system on board flash, and where this leads **[proposed; later]**
+
+Status: recorded 2026-12-18, so the design keeps room for it. Much of this
+belongs to a resident loader or OS, the loader-bound form of 13.11, which
+is a separate product. This section says what the self-loading format and
+its components give such a product, and what they must not rule out.
+
+**The idea.** A partition of the board's external NOR flash (on Daisy, the
+QSPI chip), or all of it, holds a file system instead of one mapped image.
+Its files are:
+- several packed apps;
+- arbitrary data: configs, synth banks, media assets.
+
+A resident layer lives in on-chip memory, for example an RTOS in ITCM, and
+the selected app runs from RAM (AXI, or SDRAM where fitted). Which app is
+loaded first is a persistent setting on the volume, like an `autoexec`.
+
+**Reading needs almost nothing.** When the flash is memory-mapped, a file
+system on it can be read through plain pointers. The memory-mapped source
+of 13.11 is enough, plus a small read-only file system walker:
+- Under a launcher that leaves the flash mapped (the stock Daisy bootloader
+  does), no flash driver is needed at all.
+- Otherwise a flash-init component maps it.
+
+On a memory-mapped source, a file is a contiguous run of bytes or a chain
+of runs, so a row's bytes can be read in place.
+
+**Writing belongs to the running system, not the loader.** It needs the
+flash's indirect (command) mode and sector erases. Mixing that with
+memory-mapped access, and above all with execution from the same flash, is
+hazardous on the STM32H7: there are errata, and speculative fetches can
+touch the mapped window without being asked to. Apps that run entirely
+from RAM make writing much safer. This is one more reason to treat XIP as
+a per-app choice (13.11) and not a given.
+
+**Which file system [open]:**
+- **FAT.**
+  - For: the device can appear to a PC as a USB drive, so apps and assets
+    are dragged and dropped. FatFs, and its small read-only sibling, have
+    a permissive licence.
+  - Against: FAT was not designed for NOR flash. It has no wear levelling,
+    it rewrites its allocation tables often, and it is fragile on power
+    loss.
+  - Against, when shared over USB: mass storage gives the host raw blocks,
+    not files. The host caches and writes the file system with no way to
+    coordinate with the device's own access, so the two cannot safely use
+    the volume at once. The usual answer is exclusive modes:
+    - while the device owns the volume, the host sees a drive with its
+      medium ejected;
+    - the device presents the medium only after it has released the volume
+      (unmounted, nothing open);
+    - when the host ejects it, the device remounts from scratch, keeping
+      none of its earlier cached state.
+- **A file-level USB protocol** (MTP, or a vendor class) avoids the block
+  sharing problem. The device keeps sole ownership of its file system and
+  serves files, so the on-device format can be anything, including a
+  flash-native one. The costs are more device code and weaker host support
+  for drag and drop (MTP is well supported on Windows and Linux, less so on
+  macOS).
+- **An SD card (13.11) mostly avoids both problems:**
+  - A card has its own controller doing wear levelling, so FAT, its native
+    format, suits it.
+  - The board normally owns it. Files reach it by moving the card to a PC,
+    not by sharing over USB.
+  - If the firmware does present the card to the host as a separate
+    volume, for drag and drop (a valid use), the exclusive-mode rule above
+    applies to it.
+- **A flash-native file system**, for example littlefs (BSD licence).
+  - For: wear levelling, and safe on power loss.
+  - Against: a PC cannot mount it directly. Transfers go through the
+    device (a USB class that it serves, or a tool).
+- **Both:** a flash-native volume for the system, and a small FAT area
+  only for drag-and-drop exchange.
+
+**Selecting the app at boot (the `autoexec`).** A small config file on the
+volume names the app to load. The on-chip loader honours it, but must
+always have a way out:
+- a button held at reset gives a menu, or the update mode (DFU);
+- a missing or invalid file falls back to a default, or to the update
+  mode;
+- a boot counter in memory that survives reset (backup SRAM on Daisy)
+  stops auto-loading an app that crashes in a loop.
+
+**What daisypack supplies to such a system:**
+- **The app file format.** A packed image is self-describing: rows,
+  methods, CRCs, the entry point and the vector table. A resident loader
+  can load one from a file with the same code a stub uses.
+- **The packer,** unchanged: it is still a post-link tool.
+- **Components** (13.2): the decoders, cache handling, memory bring-up and
+  the hand-off are reusable inside a resident loader. They are built to be
+  linked into something else, so this costs nothing extra.
+
+**What it adds that daisypack does not have [open; that product's
+design]:**
+- **An interface from apps to the resident layer:** a services table or
+  system calls.
+- **Where apps live in memory:** fixed addresses per app (simple, and what
+  the format describes today), or relocatable apps (the packer could keep
+  relocations, as it already does for stubs).
+- **Who owns** which memory, interrupts and peripherals while an app runs.
+- **Returning to the resident layer** when an app ends or faults.
+
+**Constraints on daisypack now, so as not to rule this out:**
+- Keep the format free of assumptions about where the bytes came from (the
+  sources axis of 13.11).
+- Keep the components free of stub-only assumptions, so a resident loader
+  can link them.
+- Keep the format's version and extension rules (spare row fields, header
+  size) so later fields, such as a source id or relocations, fit without
+  breaking old readers.

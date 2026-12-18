@@ -181,11 +181,77 @@ relevant.
   - from internal flash (no-bl): 6.09 M cycles, **95 ms**;
   - from QSPI (stock-bl): 62.9 M cycles, **983 ms**, about 10x slower.
 
-  The QSPI figure is dominated by uncached byte reads from the mapped
-  window. **[open]** whether enabling the I/D-cache in the stub (and
-  cleaning/disabling it before the hand-off), or raising the clock, is worth
-  its size. The self-test images (about 6 KB) take 11 ms (no-bl) and
-  110 to 117 ms (stock-bl).
+  The self-test images (about 6 KB) take 11 ms (no-bl) and 110 to 117 ms
+  (stock-bl).
+- ~~Whether caches in the stub are worth their size~~ **Measured
+  2026-12-18**: yes, by far.
+
+  **Variants.** These are the experiment variants (`make experiments`;
+  `DS_ICACHE`, `DS_DCACHE`, `DS_PROBE` in `hooks.c`):
+  - the entry hook turns the caches on;
+  - the hand-off hook puts CCR back as the launcher left it. It cleans and
+    invalidates the D-cache and invalidates the I-cache.
+
+  **Real app** (the same LZ4 row as above), entry to hand-off:
+  - stock-bl (QSPI):
+    - caches off: 62.9 M cycles, 983 ms;
+    - I-cache: 1.55 M cycles, 24.2 ms;
+    - I+D: 0.894 M cycles, **14.0 ms** (70x faster).
+  - no-bl (internal flash):
+    - caches off: 6.09 M cycles, 95 ms;
+    - I-cache: 1.56 M cycles, 24.3 ms;
+    - I+D: 0.904 M cycles, **14.1 ms**.
+
+  **Self-test images** with I+D: 2.8 to 3.1 ms on both hosts, against 11 ms
+  and 110 to 117 ms before. All 8 self-test runs (ram/mixed, both hosts,
+  I and I+D) pass. The real app enumerates USB after the I+D stub on
+  stock-bl.
+
+  **Cost.** The I-cache adds 128 B to the stub, and I+D adds 268 B
+  (timing stub 932 B, I+D 1200 B).
+
+  **Why the gap was so large.** It was not mainly the data reads. The stub
+  itself executes from where it is stored, so on stock-bl every instruction
+  is an uncached fetch from QSPI. In internal flash each fetch costs 7 wait
+  states (FLASH_ACR 0x37). With caches on, the two hosts take the same
+  time, so the source medium stops mattering.
+
+  **State the launcher leaves** (probe at stub entry, both hosts):
+  - clocks: HSI 64 MHz, PLLs off, VOS reset value;
+  - caches and the MPU off (CCR 0x00040200);
+  - the stock bootloader leaves QSPI memory-mapped (CR 0x01400001, which
+    is prescaler 1, so 32 MHz; CCR 0x1F18EDEB).
+
+  So "raising the clock" would mean bringing up VOS and PLL1 in the stub.
+  That might give another 5x or so. It is **[open]**, and is probably not
+  worth it at 14 ms.
+
+  Caches are the obvious first candidate for a component (design section
+  13), on by default for Daisy.
+- **Cache maintenance at the hand-off [measured 2026-12-18].** Every
+  variant now does this in `caches_handoff`, whoever turned the caches on:
+  1. clean and invalidate the D-cache if it is on;
+  2. invalidate the I-cache;
+  3. leave the launcher's enables.
+
+  This adds about 150 B to the default stubs (stock-bl 1008 B, no-bl
+  1124 B).
+
+  **Test.** `DS_SIM_LAUNCHER_CACHES` fakes a launcher that left both caches
+  on. Before turning them on, it writes 0xDEADBEEF over the first 128 KiB
+  of AXI SRAM, so the previous run's bytes cannot hide a missing clean.
+
+  **Results** (self-test, `make experiments`):
+  - the simulated launcher, with no-bl, stock-bl, and stock-bl plus the
+    cache component: all pass;
+  - the negative control (`DS_TEST_SKIP_HANDOFF_MAINT`): the ram image
+    **fails**, with no app result written. The loaded code was still in
+    the D-cache when the app fetched it.
+
+  The mixed image passed even uncleaned. Its code runs in place or from
+  ITCM, which the L1 caches do not cover. Its AXI table is only read by the
+  CPU, through the same D-cache that holds it. The 10 standard hardware cases still
+  pass.
 - CRC-32 in software, or the H7's hardware CRC unit (the stub runs before
   any HAL init).
 - The largest image the stock bootloader's DFU and SD paths accept in QSPI.

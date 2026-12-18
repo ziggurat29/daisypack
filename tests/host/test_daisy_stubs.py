@@ -119,7 +119,7 @@ def test_stub_info(host, timing, capsys):
     assert set(methods) == {0, 1, 2, 4}
     assert list(info.work) == [0] * 8
     assert info.stack % 8 == 0 and info.stack >= 48
-    assert stub.size < 1100
+    assert stub.size < 1280  # 1008 to 1184 B with the hand-off cache maintenance
     with capsys.disabled():
         print(f"\n[{info.id}] loadable size {stub.size} B, stack {info.stack} B")
 
