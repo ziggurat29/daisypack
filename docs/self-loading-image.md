@@ -332,25 +332,64 @@ header     0x9006A5C4 .. 0x9006A63C   4 rows
 payload    0x9006A63C .. 0x90073D10   .itcm_text lz4 18,712 -> 12,980
 ...
 end        0x9007B120   used 241,952 / 8,122,368   slack 7,880,416
+image      0x90040000 .. 0x9007B120   241,952 B  image_crc 0x...  table_crc 0x...  fill 0xFF 14 B
 reserved   settings 0x907F0000 .. 0x90800000   clear
 ```
 
 (Figures are illustrative.) The app author can read off where our part ends,
-and place their own storage clear of it.
+and place their own storage clear of it. The `image` line gives the image's
+size, both CRCs (section 5.3) and how many `0xFF` fill bytes it holds; a dry
+run computes them too, once the stub is built.
+
+**`info` [decided].** The kind of file is detected, not named. A stub (it
+has `.daisypack.info`) is checked by the same contract as at pack time, then
+described: size, entry, id, ABI, methods, stack, work areas, alignment and
+relocation counts. A packed image is read the way an external reader would,
+from its `PT_LOAD` bytes alone: the lowest segment address is the region
+base, vector word 1 leads to the stub head, and the head to the header. It
+prints the vector, the header and one line per row, then checks `table_crc`,
+`image_crc` and every row (each decoded, its size and CRC compared). Exit
+status is 0 only if all are OK. Any other file is an error.
 
 **The output is an ELF [decided]:**
 
-- **Loadable content.** The `PT_LOAD` segments cover only non-volatile
-  bytes:
-  - the input's XIP sections, as linked;
-  - one new segment holding the entry vector (if synthesised), the stub,
-    the header, the table and the payloads.
+- **Built fresh.** A new ELF header, program headers and file layout; not
+  an in-place patch of the input.
+- **Loadable content.** The `PT_LOAD` segments cover exactly the image span
+  `[region base, image end)`, every byte of it real file bytes, and nothing
+  else:
+  - the input's XIP sections, as linked (a section linked with VMA != LMA
+    keeps that in its own segment);
+  - the entry vector (if synthesised), the stub, the header, the table and
+    the payloads;
+  - **`0xFF` fill [decided]** for every gap: alignment pads, holes between
+    XIP sections, the pad before the stub. ELF cannot express a non-zero
+    fill without bytes, and `objcopy -O binary` would write zeros there, so
+    the fill is stored. `image_crc` covers it.
+
+  The segments are rebuilt from these pieces, not carried over from the
+  input: adjacent pieces with the same VMA - LMA share one `PT_LOAD`.
+  Non-`LOAD` program headers (e.g. `PT_ARM_EXIDX`) are kept while the
+  sections they cover still have bytes in the output, and dropped otherwise.
+- **Section table.** The input's sections keep their order and indices, so
+  symbols, relocation sections and debug info stay valid unchanged. New
+  sections are appended:
+  - `.daisypack` (`ALLOC`, `EXECINSTR`): the stub, header, table and
+    payloads, contiguous from the stub's address to the image end;
+  - `.daisypack.vector`: the synthesised two-word vector, if any;
+  - `.daisypack.fill`: one per `0xFF` gap outside `.daisypack`, so that
+    tools that work from sections (`objcopy -O binary`, `size`) see the same
+    bytes as those that work from segments. Pads inside `.daisypack` are
+    part of it.
 - **Flashing.** Any ELF-aware flasher or debugger takes it unchanged, as
   does `objcopy -O ihex/binary`.
-- **RAM sections** are kept in the section table as `NOBITS`. Their symbols
-  and debug info stay valid, but no flasher tries to write RAM.
+- **RAM sections** are kept in the section table as `NOBITS` (same address,
+  size, name and flags), and no `PT_LOAD` covers them. Their symbols and
+  debug info stay valid, but no flasher tries to write RAM.
 - **Debugging.** `.symtab` and `.debug_*` are copied from the input, so the
   output is also the file to debug with. `e_entry` is the stub's entry.
+- **Deterministic.** The same input, config and stub give a byte-identical
+  output.
 
 ## 5. On-media layout **[decided; field details open]**
 
@@ -368,7 +407,8 @@ base:   entry vector        either the app's own (word 1 patched) or a
 ```
 
 The packer fills any gaps with `0xFF`, so the image can be written as one
-contiguous file.
+contiguous file. The fill is real bytes in the output ELF's `PT_LOAD`
+segments (section 4.4), not left implied.
 
 **The app is never relocated [decided].** Nothing the app's linker placed
 moves:
@@ -653,8 +693,9 @@ section. The decoders a profile's stub includes are part of that profile.
   or a board's hardware CRC unit (a profile matter).
 - **A "leave stored at its flash LMA" option** (`AT> FLASH`) for very small
   RAM sections, where a table row costs more than it saves.
-- **The output ELF's section table**: whether the stub, header and payloads
-  get named sections (e.g. `.daisypack`) for tools like `size`.
+- ~~**The output ELF's section table**~~ **[decided]**: the stub, header,
+  table and payloads are one named section, `.daisypack`, with
+  `.daisypack.vector` and `.daisypack.fill` beside it (section 4.4).
 
 Board-specific open questions are in each board's `NOTES.md`.
 

@@ -378,9 +378,14 @@ def test_cli_exit_codes(tmp_path):
     assert "region     0x90040000" in r.stdout
     assert mp.read_text(encoding="utf-8") == r.stdout
 
-    r = run_cli(*base)  # real run: report then "not implemented"
+    r = run_cli(*base)  # real run without -o
+    assert r.returncode == 1
+    assert "-o OUT.elf is required" in r.stderr
+
+    r = run_cli(*base, "-o", str(tmp_path / "out.elf"))
     assert r.returncode == 1
     assert "not found" in r.stderr  # stub missing is an error in a real run
+    assert not (tmp_path / "out.elf").exists()
 
     cfg.write_text('profile = "nope"\n', encoding="utf-8")
     r = run_cli(*base, "--dry-run")
@@ -401,13 +406,17 @@ def test_cli_real_run_with_stub(tmp_path):
     cfg = tmp_path / "app.toml"
     cfg.write_text('profile = "p.toml"\n[defaults]\nmethod = "stored"\n',
                    encoding="utf-8")
-    r = run_cli("pack", str(elf), "-c", str(cfg))
-    assert r.returncode == 1
+    out = tmp_path / "out.elf"
+    dry = run_cli("pack", str(elf), "-c", str(cfg), "--dry-run")
+    r = run_cli("pack", str(elf), "-c", str(cfg), "-o", str(out))
+    assert r.returncode == 0, r.stderr
     end = 0x90040008 + slay["size"]
     assert f"stub       0x90040008 .. 0x{end:08X}   stub.elf" in r.stdout
     assert "decodes lz4, stored, xip, zero" in r.stdout
     assert "stack 200 B" in r.stdout and "estimate" not in r.stdout
-    assert "output ELF writing not implemented yet" in r.stderr
+    assert "image_crc 0x" in r.stdout and "fill 0xFF" in r.stdout
+    assert dry.stdout == r.stdout     # a dry run reports exactly what a real run does
+    assert dp.read_elf(out).entry == 0x90040009
 
 
 # ---- zero-fill and startup duties

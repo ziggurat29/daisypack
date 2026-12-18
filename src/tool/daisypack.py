@@ -8,8 +8,9 @@ app XIP content, stub, header, segment table, payloads) and checks it.
 
 Done: ELF reading, LMA derivation, profile/app config, compression (stored,
 LZ4, deflate), layout, checks, stub contract checks and rebasing,
-.daisypack.info, and the layout report (--dry-run / --map). Not yet: CRCs,
-writing the output ELF, `info`.
+.daisypack.info, the layout report (--dry-run / --map), row/image/table
+CRCs, writing the output ELF (0xFF gap fill as real bytes), and `info`
+(stub self-description; packed-image checks). Not yet: nothing planned.
 
 Stdlib only. See docs/self-loading-image.md (sections 3-5) for the design.
 """
@@ -1009,6 +1010,8 @@ class Row:
     src: int = 0
     src_size: int = 0
     payload: bytes = None
+    crc: int = 0            # CRC-32 of the `size` bytes at lma once loaded
+    indices: list = field(default_factory=list)   # input section indices
 
     @property
     def method_id(self):
@@ -1043,6 +1046,8 @@ class Layout:
     warnings: list
     startup: list = field(default_factory=list)  # (section, text): app's duty
     scratch: "Scratch" = None
+    xip_secs: list = field(default_factory=list)  # Section, stored in place
+    packed: "Packed" = None    # assembled image (None while the stub is not built)
 
     @property
     def image_size(self):
@@ -1231,19 +1236,21 @@ def plan(elf, config, stub):
                 last.method == method and last.verify == verify):
             last.size += sec.size
             last.names.append(sec.name)
+            last.indices.append(sec.index)
             if method != "zero":
                 last.payload += elf.section_bytes(sec)
         else:
             data = b"" if method == "zero" else bytes(elf.section_bytes(sec))
             rows.append(Row(sec.lma, sec.size, method, verify, [sec.name], 0, 0,
-                            data))
+                            data, indices=[sec.index]))
 
     # Verify-only rows for XIP sections (explicit per-section verify only;
-    # [defaults] verify applies to RAM rows).
+    # [defaults] verify applies to RAM rows). Their CRC is taken from the
+    # assembled image, since a patched vector table changes its bytes.
     for sec in xip:
         if config.sections.get(sec.name, {}).get("verify"):
             rows.append(Row(sec.lma, sec.size, "xip", True, [sec.name], sec.lma,
-                            sec.size))
+                            sec.size, indices=[sec.index]))
     rows.sort(key=lambda r: r.lma)
 
     # Every row's method must be one the stub decodes (design 6). Checked
@@ -1321,9 +1328,13 @@ def plan(elf, config, stub):
                             f"{num(sec.size)} B   (VMA != LMA)"))
 
     # Compress last, so every cheap config/input check above fails first.
+    # Row CRCs (design 5.3) come from the uncompressed bytes.
     for row in rows:
+        if row.method == "zero":
+            row.crc = _crc_zeros(row.size)
         if row.method in ("xip", "zero"):
             continue
+        row.crc = zlib.crc32(row.payload)
         row.payload = COMPRESSORS[row.method][1](row.payload)
         row.src_size = len(row.payload)
 
@@ -1387,10 +1398,320 @@ def plan(elf, config, stub):
         else:
             host.append("sp unchecked (no rule)")
 
-    return Layout(prof, rs, prof.region_limit, kind, rs, (word0, entry), note,
-                  app_vectors, app_reset, [tuple(r) for r in runs], stub,
-                  stub_start, stub_end, header_addr, table_addr, rows, image_end,
-                  config.reserves, host, warnings, startup, scratch)
+    lay = Layout(prof, rs, prof.region_limit, kind, rs, (word0, entry), note,
+                 app_vectors, app_reset, [tuple(r) for r in runs], stub,
+                 stub_start, stub_end, header_addr, table_addr, rows, image_end,
+                 config.reserves, host, warnings, startup, scratch,
+                 sorted(xip, key=lambda s: s.lma))
+    # Assemble now (dry run too): CRCs and fill go in the report, and a dry
+    # run must fail exactly where a real one would.
+    lay.packed = assemble(elf, lay)
+    return lay
+
+
+# ---------------------------------------------------------------------------
+# Image assembly (design 5, 5.3)
+
+FILL_BYTE = 0xFF
+VECTOR_SECTION = ".daisypack.vector"
+FILL_SECTION = ".daisypack.fill"
+MAIN_SECTION = ".daisypack"
+SHF_EXECINSTR = 4
+PF_X, PF_W, PF_R = 1, 2, 4
+
+
+def _crc_zeros(n):
+    crc = 0
+    z = bytes(min(n, 1 << 16))
+    while n:
+        k = min(n, len(z))
+        crc = zlib.crc32(memoryview(z)[:k], crc)
+        n -= k
+    return crc
+
+
+@dataclass
+class Piece:
+    """A run of the image span, for the output's sections and segments."""
+    start: int
+    end: int
+    kind: str          # "xip", "vector", "fill", "daisypack"
+    sec: Section = None
+    pflags: int = PF_R
+
+    @property
+    def delta(self):   # VMA - LMA (nonzero only for XIP sections linked AT>)
+        return self.sec.addr - self.sec.lma if self.sec is not None else 0
+
+
+@dataclass
+class Packed:
+    """The assembled image: the bytes of [region base, image end)."""
+    base: int
+    data: bytes
+    pieces: list       # Piece, tiling the span in address order
+    fill: int          # 0xFF bytes in no input section and none of ours
+    image_crc: int
+    table_crc: int
+
+    @property
+    def size(self):
+        return len(self.data)
+
+
+def _pflags(sec):
+    return (PF_R | (PF_X if sec.flags & SHF_EXECINSTR else 0)
+            | (PF_W if sec.flags & SHF_WRITE else 0))
+
+
+def assemble(elf, lay):
+    """Lay out the image bytes, fill the gaps with 0xFF, and compute the
+    row, image and table CRCs. None if the stub is not built (dry run)."""
+    st = lay.stub
+    if not st.present:
+        return None
+    rs = lay.region_start
+    n = lay.image_end - rs
+    img = bytearray([FILL_BYTE]) * n
+    owned = []        # (start, end, what): bytes something put there
+
+    def put(addr, data, what):
+        o = addr - rs
+        if o < 0 or o + len(data) > n:
+            raise DaisypackError(f"{what} {hexa(addr)} .. "
+                                 f"{hexa(addr + len(data))} lies outside the "
+                                 f"image {hexa(rs)} .. {hexa(lay.image_end)}")
+        img[o:o + len(data)] = data
+        if data:
+            owned.append((addr, addr + len(data), what))
+
+    word0, word1 = lay.vector_words
+    pieces = []
+    if lay.vector_kind == "synthesised":
+        if word0 is None:
+            raise DaisypackError(f"synthesised vector needs an initial SP, but "
+                                 f"profile {lay.profile.name} declares no "
+                                 f"[scratch]")
+        put(rs, struct.pack("<II", word0, word1), "entry vector")
+        pieces.append(Piece(rs, rs + 8, "vector"))
+    for sec in lay.xip_secs:
+        put(sec.lma, elf.section_bytes(sec), f"section {sec.name}")
+        pieces.append(Piece(sec.lma, sec.lma + sec.size, "xip", sec, _pflags(sec)))
+    if lay.vector_kind == "patched":
+        struct.pack_into("<I", img, lay.vector_addr - rs + 4, word1)
+
+    sc = lay.scratch
+    scratch = ({} if sc is None else
+               {"daisypack_stack_top": sc.end, "daisypack_work": sc.start})
+    put(lay.stub_start, rebase_stub(st, lay.stub_start, scratch), "stub")
+    for r in lay.rows:
+        if r.method == "xip":
+            o = r.lma - rs
+            r.crc = zlib.crc32(img[o:o + r.size])
+    table = b"".join(struct.pack(ROW_FMT, r.lma, r.size, r.src, r.src_size,
+                                 r.method_id, ROW_FLAG_VERIFY if r.verify else 0,
+                                 0, r.crc) for r in lay.rows)
+
+    def header(image_crc, table_crc):
+        return struct.pack(HEADER_FMT, MAGIC, FORMAT_VERSION, HEADER_SIZE,
+                           lay.app_vectors, lay.app_reset, 0, len(lay.rows),
+                           ROW_SIZE, n, image_crc, table_crc)
+
+    put(lay.header_addr, header(0, 0), "header")
+    put(lay.table_addr, table, "segment table")
+    for r in lay.rows:
+        if r.method not in ("xip", "zero"):
+            put(r.src, r.payload, f"payload {' '.join(r.names)}")
+    pieces.append(Piece(lay.stub_start, lay.image_end, "daisypack",
+                        pflags=PF_R | PF_X))
+
+    owned.sort()
+    for (a0, a1, w0), (b0, _b1, w1) in zip(owned, owned[1:]):
+        if b0 < a1:
+            raise DaisypackError(f"{w1} at {hexa(b0)} overlaps {w0} "
+                                 f"({hexa(a0)} .. {hexa(a1)})")
+    fill = n - sum(e - s for s, e, _ in owned)
+
+    # Gaps outside .daisypack become fill pieces (pads inside it are its own).
+    pieces.sort(key=lambda p: p.start)
+    tiled = []
+    pos = rs
+    for p in pieces:
+        if p.start > pos:
+            tiled.append(Piece(pos, p.start, "fill"))
+        tiled.append(p)
+        pos = p.end
+    assert pos == lay.image_end
+
+    # CRCs in the order of design 5.3: image (both fields 0), then table.
+    image_crc = zlib.crc32(img)
+    table_crc = zlib.crc32(table, zlib.crc32(header(image_crc, 0)))
+    o = lay.header_addr - rs
+    img[o:o + HEADER_SIZE] = header(image_crc, table_crc)
+    return Packed(rs, bytes(img), tiled, fill, image_crc, table_crc)
+
+
+# ---------------------------------------------------------------------------
+# Output ELF (design 4.4)
+
+def _segments(pk):
+    """PT_LOADs from the image pieces: contiguous runs with one VMA - LMA."""
+    segs = []
+    for p in pk.pieces:
+        if p.end == p.start:
+            continue
+        last = segs[-1] if segs else None
+        if last and last[1] == p.start and last[2] == p.delta:
+            last[1] = p.end
+            last[3] |= p.pflags
+        else:
+            segs.append([p.start, p.end, p.delta, p.pflags])
+    return segs
+
+
+def build_output(elf, lay):
+    """The output ELF's bytes: a fresh header, program headers and file
+    layout. Input sections keep their order and indices; .daisypack (and the
+    vector and fill sections, if any) are appended."""
+    pk = lay.packed
+    d = elf.data
+    (e_type, e_machine, e_version, _entry, e_phoff, e_shoff, e_flags, _ehsize,
+     e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx) = struct.unpack_from(
+        "<HHIIIIIHHHHHH", d, 16)
+    if not 0 < e_shstrndx < e_shnum:
+        raise DaisypackError(f"{elf.path}: no section name table")
+    raw = [list(struct.unpack_from("<10I", d, e_shoff + i * e_shentsize))
+           for i in range(e_shnum)]
+    rawph = [struct.unpack_from("<8I", d, e_phoff + i * e_phentsize)
+             for i in range(e_phnum)]
+    rs = pk.base
+
+    # New sections, in address order; .daisypack last.
+    shstr = bytearray(elf.section_bytes(elf.sections[e_shstrndx]))
+    if not shstr.endswith(b"\0"):
+        shstr += b"\0"
+    name_off = {}
+    for nm in (VECTOR_SECTION, FILL_SECTION, MAIN_SECTION):
+        name_off[nm] = len(shstr)
+        shstr += nm.encode() + b"\0"
+    new = []   # (raw header, piece)
+    for p in pk.pieces:
+        if p.kind == "vector":
+            new.append(([name_off[VECTOR_SECTION], SHT_PROGBITS, SHF_ALLOC,
+                         p.start, 0, p.end - p.start, 0, 0, 4, 0], p))
+        elif p.kind == "fill":
+            new.append(([name_off[FILL_SECTION], SHT_PROGBITS, SHF_ALLOC,
+                         p.start, 0, p.end - p.start, 0, 0, 1, 0], p))
+    dp_piece = next(p for p in pk.pieces if p.kind == "daisypack")
+    new.append(([name_off[MAIN_SECTION], SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR,
+                 dp_piece.start, 0, dp_piece.end - dp_piece.start, 0, 0,
+                 lay.stub.align, 0], dp_piece))
+
+    # RAM-LMA sections now carried as payloads: NOBITS, same addr/size/flags.
+    to_nobits = {i for r in lay.rows if r.method in COMPRESSORS for i in r.indices}
+    for i in to_nobits:
+        raw[i][1] = SHT_NOBITS
+    in_image = {s.index for s in lay.xip_secs}
+
+    # Program headers: PT_LOADs rebuilt from the image; other kinds carried
+    # over while every section they cover still has bytes in the output.
+    segs = _segments(pk)
+    carried = []
+    for ph in rawph:
+        if ph[0] == PT_LOAD:
+            continue
+        if ph[4] == 0:
+            carried.append((ph, None))
+            continue
+        cov = [s for s in elf.sections if s.type not in (SHT_NULL, SHT_NOBITS)
+               and s.size and ph[1] <= s.offset and s.offset + s.size <= ph[1] + ph[4]]
+        if cov and not any(s.index in to_nobits for s in cov):
+            carried.append((ph, cov))
+    phnum = len(segs) + len(carried)
+
+    # File layout: headers, the image, then the other sections in index order.
+    # (offset == address modulo 16, so every segment can claim 16-byte p_align)
+    blob_off = align(52 + 32 * phnum, 16) + rs % 16
+    out = bytearray(blob_off)
+    out += pk.data
+    pos = len(out)
+    newoff = {}
+    for i, r in enumerate(raw):
+        if i == 0:
+            continue
+        if i in in_image:
+            sec = elf.sections[i]
+            newoff[i] = blob_off + (sec.lma - rs)
+            continue
+        if i == e_shstrndx:
+            content = bytes(shstr)
+        elif r[1] == SHT_NOBITS or r[1] == SHT_NULL:
+            content = None
+        else:
+            content = d[r[4]:r[4] + r[5]]
+        if content is None:
+            newoff[i] = pos
+            continue
+        pos = align(pos, max(r[8], 1))
+        out += bytes(pos - len(out))
+        newoff[i] = pos
+        out += content
+        pos = len(out)
+    for i, r in enumerate(raw):
+        if i:
+            r[4] = newoff[i]
+            if i == e_shstrndx:
+                r[5] = len(shstr)
+    for r, p in new:
+        r[4] = blob_off + (p.start - rs)
+    shoff = align(pos, 4)
+    out += bytes(shoff - len(out))
+    for r in raw + [r for r, _ in new]:
+        out += struct.pack("<10I", *r)
+
+    # Program headers.
+    phdrs = []
+    for lo, hi, delta, fl in segs:
+        off = blob_off + (lo - rs)
+        va = (lo + delta) & 0xFFFFFFFF
+        a = 16
+        while (off - va) % a:
+            a //= 2
+        phdrs.append(struct.pack("<8I", PT_LOAD, off, va, lo, hi - lo, hi - lo,
+                                 fl, a))
+    for ph, cov in carried:
+        ph = list(ph)
+        if cov is None:
+            ph[1] = 0
+        else:
+            moved = {newoff[s.index] - s.offset for s in cov}
+            if len(moved) != 1:
+                continue
+            ph[1] += moved.pop()
+        phdrs.append(struct.pack("<8I", *ph))
+    phnum = len(phdrs)
+
+    ehdr = d[:16] + struct.pack("<HHIIIIIHHHHHH", e_type, e_machine, e_version,
+                                lay.vector_words[1], 52, shoff, e_flags, 52, 32,
+                                phnum, 40, len(raw) + len(new), e_shstrndx)
+    out[0:52] = ehdr
+    out[52:52 + 32 * phnum] = b"".join(phdrs)
+    return bytes(out)
+
+
+def write_output(path, data):
+    path = str(path)
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except OSError as e:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise DaisypackError(f"cannot write {path}: {e.strerror or e}") from None
 
 
 # ---------------------------------------------------------------------------
@@ -1446,6 +1767,14 @@ def format_report(lay):
     total = lay.region_limit - lay.region_start
     out.append(f"end        {hexa(lay.image_end)}   used {num(lay.image_size)} / "
                f"{num(total)}   slack {num(lay.region_limit - lay.image_end)}")
+    pk = lay.packed
+    if pk is None:
+        out.append(f"image      {hexa(lay.region_start)} .. {hexa(lay.image_end)}   "
+                   f"{num(lay.image_size)} B; CRCs not computed (stub not built)")
+    else:
+        out.append(f"image      {hexa(pk.base)} .. {hexa(pk.base + pk.size)}   "
+                   f"{num(pk.size)} B  image_crc 0x{pk.image_crc:08X}  "
+                   f"table_crc 0x{pk.table_crc:08X}  fill 0xFF {num(pk.fill)} B")
     for r in lay.reserves:
         out.append(f"reserved   {r.name} {hexa(r.start)} .. {hexa(r.end)}   clear")
     out.append("host       " + "; ".join(lay.host_lines))
@@ -1462,6 +1791,8 @@ def format_report(lay):
 # CLI
 
 def cmd_pack(args):
+    if not args.dry_run and not args.output:
+        raise DaisypackError("pack: -o OUT.elf is required (or use --dry-run)")
     config = load_config(args.config, args.profile_dir)
     elf = read_elf(args.input)
     stub = load_stub(config.profile, args.dry_run)
@@ -1476,11 +1807,265 @@ def cmd_pack(args):
             raise DaisypackError(f"cannot write {args.map}: {e.strerror or e}")
     if args.dry_run:
         return 0
-    raise DaisypackError("output ELF writing not implemented yet")
+    write_output(args.output, build_output(elf, lay))
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# info (design 4.4): a stub's self-description, or a packed image's checks
+
+_METHOD_NAMES = {v: k for k, v in _METHOD_IDS.items()}
+
+
+def _method_name(mid):
+    return _METHOD_NAMES.get(mid, f"method {mid}")
+
+
+def format_stub_info(st):
+    """The report for a stub ELF (as read_stub returns it)."""
+    i = st.info
+    meth = ", ".join(_method_name(m) for m in sorted(i.methods))
+    out = [f"stub       {st.path}",
+           f"size       {num(st.size)} B (loadable image)",
+           f"entry      offset {st.entry_off}",
+           f"id         '{i.id}'",
+           f"abi        {i.abi}",
+           f"methods    {meth}",
+           f"stack      {num(i.stack)} B"]
+    work = [f"{_method_name(m)} {num(i.work[m])} B" for m in sorted(i.methods)
+            if m < len(i.work) and i.work[m]]
+    out.append("work area  " + (", ".join(work) if work else "none needed"))
+    out.append(f"align      {st.align}")
+    rc = ", ".join(f"{k} {v}" for k, v in sorted(st.rel_counts.items()))
+    out.append("relocs     " + (rc or "none"))
+    for w in st.warnings:
+        out.append(f"warning    {w}")
+    return "\n".join(out) + "\n"
+
+
+class _Mem:
+    """Address -> bytes, from the PT_LOAD segments only (what a flasher or
+    an external reader sees). Addresses are the segments' paddr (LMA)."""
+
+    def __init__(self, elf):
+        segs = sorted((s.paddr, elf.data[s.offset:s.offset + s.filesz])
+                      for s in elf.segments if s.type == PT_LOAD and s.filesz)
+        self.runs = []          # merged [start, bytearray], address order
+        for pa, data in segs:
+            if self.runs and pa < self.runs[-1][0] + len(self.runs[-1][1]):
+                raise DaisypackError(f"{elf.path}: PT_LOAD segments overlap "
+                                     f"at {hexa(pa)}")
+            if self.runs and pa == self.runs[-1][0] + len(self.runs[-1][1]):
+                self.runs[-1][1] += data
+            else:
+                self.runs.append([pa, bytearray(data)])
+        if not self.runs:
+            raise DaisypackError(f"{elf.path}: no loadable segments with "
+                                 f"file bytes")
+        self.base = self.runs[0][0]
+
+    def covered(self, addr, n):
+        return any(s <= addr and addr + n <= s + len(d) for s, d in self.runs)
+
+    def read(self, addr, n, what):
+        for s, d in self.runs:
+            if s <= addr and addr + n <= s + len(d):
+                return bytes(d[addr - s:addr - s + n])
+        raise DaisypackError(f"{what} at {hexa(addr)} .. {hexa(addr + n)} is "
+                             f"not covered by the image's PT_LOAD segments")
+
+
+@dataclass
+class RowCheck:
+    lma: int
+    size: int
+    method: int
+    src: int
+    src_size: int
+    verify: bool
+    crc: int
+    ok: bool = True
+    note: str = ""
+    ratio: str = ""
+
+
+@dataclass
+class PackedInfo:
+    path: str
+    base: int
+    entry: int
+    word0: int
+    stub_start: int
+    hdr_addr: int
+    hdr: dict
+    rows: list
+    table_crc_got: int
+    table_ok: bool
+    image_crc_got: int
+    image_ok: bool
+    image_note: str = ""
+
+
+_HDR_KEYS = ("magic version header_size app_vectors app_reset flags seg_count "
+             "seg_size image_size image_crc table_crc").split()
+
+
+def inspect_packed(elf):
+    """Parse and check a packed image the way an external reader would:
+    from its PT_LOAD bytes alone. None if it has no stub head (not a packed
+    image); DaisypackError if it has one but is structurally broken."""
+    mem = _Mem(elf)
+    base = mem.base
+    if not mem.covered(base, 8):
+        return None
+    word0, entry = struct.unpack("<II", mem.read(base, 8, "vector"))
+    head = entry & ~1
+    if not entry & 1 or not mem.covered(head, 12):
+        return None
+    bn, _res, magic, hptr = struct.unpack("<HH4sI", mem.read(head, 12, "stub head"))
+    if bn >> 11 != 0x1C or magic != b"DPAK":
+        return None
+    hdr_addr = hptr
+    raw = mem.read(hdr_addr, HEADER_SIZE, "SLI header")
+    h = dict(zip(_HDR_KEYS, struct.unpack(HEADER_FMT, raw)))
+    if h["magic"] != MAGIC:
+        raise DaisypackError(f"SLI header at {hexa(hdr_addr)}: bad magic "
+                             f"{h['magic']!r}, expected {MAGIC!r}")
+    if h["version"] != FORMAT_VERSION:
+        raise DaisypackError(f"SLI header: format version {h['version']}, "
+                             f"this daisypack reads {FORMAT_VERSION}")
+    if h["header_size"] < HEADER_SIZE or h["seg_size"] < ROW_SIZE:
+        raise DaisypackError(f"SLI header: header_size {h['header_size']} / "
+                             f"seg_size {h['seg_size']} are smaller than "
+                             f"version {FORMAT_VERSION} needs "
+                             f"({HEADER_SIZE} / {ROW_SIZE})")
+    t0 = hdr_addr + h["header_size"]
+    hdr_bytes = mem.read(hdr_addr, h["header_size"], "SLI header")
+    table = mem.read(t0, h["seg_count"] * h["seg_size"], "segment table")
+    # table_crc: header with its table_crc field 0, then the table
+    hz = bytearray(hdr_bytes)
+    hz[32:36] = bytes(4)
+    table_got = zlib.crc32(table, zlib.crc32(bytes(hz)))
+    # image_crc: [base, base + image_size), both CRC fields 0
+    size = h["image_size"]
+    if size < hdr_addr - base + h["header_size"]:
+        raise DaisypackError(f"SLI header: image_size {num(size)} ends before "
+                             f"the header itself")
+    image_got, image_ok, inote = 0, False, ""
+    if mem.covered(base, size):
+        img = bytearray(mem.read(base, size, "image"))
+        o = hdr_addr - base
+        img[o + 28:o + 36] = bytes(8)
+        image_got = zlib.crc32(img)
+        image_ok = image_got == h["image_crc"]
+    else:
+        gaps, pos = 0, base
+        for s, d in mem.runs:
+            if s > pos and pos < base + size:
+                gaps += min(s, base + size) - pos
+            pos = max(pos, s + len(d))
+        gaps += max(0, base + size - pos)
+        inote = (f"incomplete: {num(gaps)} B of [{hexa(base)}, "
+                 f"{hexa(base + size)}) are not covered by any PT_LOAD")
+    rows = []
+    for k in range(h["seg_count"]):
+        lma, rsize, src, src_size, mid, fl, _r, crc = struct.unpack_from(
+            ROW_FMT, table, k * h["seg_size"])
+        rc = RowCheck(lma, rsize, mid, src, src_size, bool(fl & ROW_FLAG_VERIFY),
+                      crc)
+        try:
+            if mid == METHOD_IN_PLACE:
+                data = mem.read(lma, rsize, "XIP row")
+            elif mid == METHOD_ZERO:
+                data = unpack_row(mid, b"", rsize)
+            elif mid in DECOMPRESSORS:
+                data = unpack_row(mid, mem.read(src, src_size, "payload"), rsize)
+            else:
+                raise DaisypackError(f"unknown method id {mid}")
+            if len(data) != rsize:
+                rc.ok, rc.note = False, f"decoded {num(len(data))} B, row says {num(rsize)}"
+            else:
+                got = zlib.crc32(data)
+                if got != crc:
+                    rc.ok = False
+                    rc.note = f"crc expected 0x{crc:08X}, got 0x{got:08X}"
+            if mid in (2, 3) and rsize:
+                rc.ratio = f"{100.0 * src_size / rsize:.1f}%"
+        except DaisypackError as e:
+            rc.ok, rc.note = False, str(e)
+        rows.append(rc)
+    return PackedInfo(str(elf.path), base, entry, word0, head, hdr_addr, h, rows,
+                      table_got, table_got == h["table_crc"], image_got,
+                      image_ok, inote)
+
+
+def format_packed_info(pi):
+    """(report text, all_ok)."""
+    h = pi.hdr
+    out = [f"image      {pi.path}",
+           f"region     base {hexa(pi.base)}",
+           f"vector     initial SP {hexa(pi.word0)}  entry {hexa(pi.entry)} "
+           f"(stub at {hexa(pi.stub_start)})",
+           f"app        vectors {hexa(h['app_vectors'])}  reset {hexa(h['app_reset'])}",
+           f"header     {hexa(pi.hdr_addr)}   format version {h['version']}, "
+           f"{h['seg_count']} row{'s' if h['seg_count'] != 1 else ''}",
+           f"span       {hexa(pi.base)} .. {hexa(pi.base + h['image_size'])}   "
+           f"{num(h['image_size'])} B"]
+    cols = ["row", "lma", "size", "method", "src", "src_size", "verify", "crc",
+            "ratio", "status"]
+    tab = [cols]
+    for k, r in enumerate(pi.rows):
+        tab.append([str(k), hexa(r.lma), num(r.size), _method_name(r.method),
+                    hexa(r.src) if r.method not in (0, 4) else "-",
+                    num(r.src_size) if r.method not in (0, 4) else "-",
+                    "yes" if r.verify else "no", f"0x{r.crc:08X}",
+                    r.ratio or "-", "OK" if r.ok else "MISMATCH"])
+    w = [max(len(row[c]) for row in tab) for c in range(len(cols))]
+    for row in tab:
+        out.append("           " + "  ".join(
+            v.ljust(w[c]) if c in (3, 9) else v.rjust(w[c])
+            for c, v in enumerate(row)).rstrip())
+    for k, r in enumerate(pi.rows):
+        if not r.ok:
+            out.append(f"           row {k}: {r.note}")
+    bad = sum(1 for r in pi.rows if not r.ok)
+    out.append(f"table_crc  {'OK' if pi.table_ok else 'MISMATCH'}   expected "
+               f"0x{h['table_crc']:08X}  got 0x{pi.table_crc_got:08X}")
+    if pi.image_note:
+        out.append(f"image_crc  MISMATCH   {pi.image_note}")
+    else:
+        out.append(f"image_crc  {'OK' if pi.image_ok else 'MISMATCH'}   expected "
+                   f"0x{h['image_crc']:08X}  got 0x{pi.image_crc_got:08X}")
+    fails = bad + (not pi.table_ok) + (not pi.image_ok)
+    if fails:
+        out.append(f"result     FAILED: {fails} check{'s' if fails != 1 else ''} "
+                   f"failed ({bad} of {len(pi.rows)} rows"
+                   f"{', table_crc' if not pi.table_ok else ''}"
+                   f"{', image_crc' if not pi.image_ok else ''})")
+    else:
+        out.append("result     all checks OK")
+    return "\n".join(out) + "\n", not fails
 
 
 def cmd_info(args):
-    raise DaisypackError("info: not implemented yet")
+    try:
+        elf = read_elf(args.file)
+    except DaisypackError as e:
+        if "not an ELF file" in str(e):
+            raise DaisypackError(f"{args.file}: neither a stub nor a packed "
+                                 f"image (not an ELF file)") from None
+        raise
+    if any(s.name == ".daisypack.info" for s in elf.sections):
+        sys.stdout.write(format_stub_info(read_stub(args.file)))
+        return 0
+    pi = inspect_packed(elf)
+    if pi is None:
+        raise DaisypackError(f"{args.file}: neither a stub (no .daisypack.info "
+                             f"section) nor a packed image (no stub head "
+                             f"reached from the vector at the lowest PT_LOAD)")
+    text, ok = format_packed_info(pi)
+    sys.stdout.write(text)
+    return 0 if ok else 1
 
 
 def build_parser():
