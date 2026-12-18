@@ -6,9 +6,10 @@ load address (LMA) against a target profile's memory map, chooses a storage
 method for the sections that load into RAM, lays out the output (entry vector,
 app XIP content, stub, header, segment table, payloads) and checks it.
 
-Step 1 (this file): ELF reading, LMA derivation, profile/app config, layout,
-checks and the layout report (--dry-run / --map). Not yet: LZ4, stub rebasing,
-.daisypack.info parsing, CRCs, writing the output ELF.
+Done: ELF reading, LMA derivation, profile/app config, compression (stored,
+LZ4, deflate), layout, checks, stub contract checks and rebasing,
+.daisypack.info, and the layout report (--dry-run / --map). Not yet: CRCs,
+writing the output ELF, `info`.
 
 Stdlib only. See docs/self-loading-image.md (sections 3-5) for the design.
 """
@@ -53,11 +54,39 @@ SCRATCH_WORK_ESTIMATE = {"stored": 0, "lz4": 0, "deflate": 2048, "zero": 0,
 # may share them (it is finished before the app's startup runs).
 SCRATCH_SHAREABLE = {".bss", "._user_heap_stack", ".heap", ".stack"}
 
+# Stub self-description (.daisypack.info), design 5.2 / stub-authoring 5:
+# magic, abi, size, methods (bit n = decodes method id n), stack, work[8]
+# (decoder work-area bytes per method id), id (provenance, NUL padded).
+STUB_ABI = 1
+INFO_MAGIC = b"DPKI"
+INFO_FMT = "<4sHHII8I32s"
+INFO_SIZE = 80
+assert struct.calcsize(INFO_FMT) == INFO_SIZE
+# Scratch symbols: absolute in the stub (value 0); the packer points their
+# R_ARM_ABS32 references at the placed scratch.
+SCRATCH_SYMBOLS = ("daisypack_stack_top", "daisypack_work")
+
 # ELF constants
 SHT_NULL, SHT_PROGBITS, SHT_SYMTAB, SHT_NOBITS = 0, 1, 2, 8
+SHT_RELA, SHT_REL = 4, 9
+SHN_UNDEF, SHN_ABS = 0, 0xFFF1
+STT_SECTION = 3
+SHF_WRITE = 1
 SHF_ALLOC = 2
 SHF_TLS = 0x400
 PT_LOAD = 1
+
+# ARM relocation types (AAELF32). ABS32 is the only one the packer rewrites.
+R_ARM_NONE, R_ARM_ABS32, R_ARM_V4BX = 0, 2, 40
+# Place-relative within the stub: already correct after a rebase, provided
+# the target is inside the stub too.
+R_ARM_PCREL = {
+    3: "R_ARM_REL32", 10: "R_ARM_THM_CALL", 11: "R_ARM_THM_PC8",
+    30: "R_ARM_THM_JUMP24", 42: "R_ARM_PREL31", 49: "R_ARM_THM_MOVW_PREL_NC",
+    50: "R_ARM_THM_MOVT_PREL", 51: "R_ARM_THM_JUMP19", 102: "R_ARM_THM_JUMP11",
+    103: "R_ARM_THM_JUMP8", 104: "R_ARM_THM_ALU_PREL_11_0",
+    105: "R_ARM_THM_PC12",
+}
 
 
 class DaisypackError(Exception):
@@ -188,6 +217,9 @@ COMPRESSORS = {
     "lz4": (2, _compress_lz4),
     "deflate": (3, _compress_deflate),
 }
+# Method name -> id, for every row method (incl. the payload-less ones).
+_METHOD_IDS = {"xip": METHOD_IN_PLACE, "zero": METHOD_ZERO,
+               **{k: v[0] for k, v in COMPRESSORS.items()}}
 
 
 # ---------------------------------------------------------------------------
@@ -323,6 +355,7 @@ class Section:
     info: int
     entsize: int
     lma: int = None  # set by loadable_sections()
+    addralign: int = 1
 
 
 @dataclass
@@ -337,6 +370,14 @@ class Segment:
 
 
 @dataclass
+class Symbol:
+    name: str
+    value: int
+    type: int    # STT_*
+    shndx: int   # SHN_UNDEF (0), SHN_ABS (0xFFF1), or a section index
+
+
+@dataclass
 class Elf:
     path: str
     data: bytes
@@ -344,6 +385,7 @@ class Elf:
     segments: list
     sections: list
     symbols: dict  # name -> value (defined symbols only)
+    symtab: list = field(default_factory=list)  # Symbol, by index (relocs)
 
     def section_bytes(self, sec):
         return self.data[sec.offset:sec.offset + sec.size]
@@ -392,13 +434,14 @@ def read_elf(path):
                            "section header"))
     shstr_off = raw[e_shstrndx][4] if 0 <= e_shstrndx < len(raw) else 0
     sections = []
-    for i, (nm, t, fl, ad, off, sz, lk, inf, _al, es) in enumerate(raw):
+    for i, (nm, t, fl, ad, off, sz, lk, inf, al, es) in enumerate(raw):
         if t != SHT_NOBITS and t != SHT_NULL and off + sz > len(data):
             raise DaisypackError(f"{path}: section {i} extends past end of file")
         sections.append(Section(i, _cstr(data, shstr_off + nm), t, fl, ad,
-                                off, sz, lk, inf, es))
+                                off, sz, lk, inf, es, addralign=max(al, 1)))
 
     symbols = {}
+    symtab = []
     for sec in sections:
         if sec.type != SHT_SYMTAB:
             continue
@@ -406,12 +449,15 @@ def read_elf(path):
         if strsec is None:
             continue
         for k in range(sec.size // 16):
-            nm, val, _sz, _info, _oth, shndx = _unpack(
+            nm, val, _sz, info, _oth, shndx = _unpack(
                 "<IIIBBH", data, sec.offset + k * 16, "symbol")
+            name = _cstr(data, strsec.offset + nm) if nm else ""
+            symtab.append(Symbol(name, val, info & 0xF, shndx))
             if shndx == 0 or nm == 0:
                 continue
-            symbols.setdefault(_cstr(data, strsec.offset + nm), val)
-    return Elf(path, data, e_entry, segments, sections, symbols)
+            symbols.setdefault(name, val)
+        break  # one SHT_SYMTAB per file; relocations index into it
+    return Elf(path, data, e_entry, segments, sections, symbols, symtab)
 
 
 def loadable_sections(elf):
@@ -727,12 +773,218 @@ def load_config(app_toml, profile_dirs=()):
 # Stub
 
 @dataclass
+class StubSelfInfo:
+    """The parsed .daisypack.info."""
+    abi: int
+    methods: set         # method ids the stub decodes
+    stack: int
+    work: list           # work-area bytes per method id 0..7
+    id: str
+
+
+@dataclass
+class Reloc:
+    offset: int          # byte offset into the stub image
+    type: int
+    symbol: str          # name, or the scratch symbol it targets; "" = in-stub
+    scratch: str = ""    # the SCRATCH_SYMBOLS name, if this is a scratch ref
+
+
+@dataclass
 class StubInfo:
     path: Path
     present: bool
     size: int
     entry_off: int = 0
     warnings: list = field(default_factory=list)
+    image: bytes = b""   # loadable bytes as linked at 0
+    end_off: int = 0     # daisypack_end: the header goes exactly here
+    info: StubSelfInfo = None
+    relocs: list = field(default_factory=list)  # Reloc, ABS32 only
+    rel_counts: dict = field(default_factory=dict)  # type name -> count
+    align: int = 8       # placement alignment the stub needs
+
+
+def _reloc_name(t):
+    if t == R_ARM_ABS32:
+        return "R_ARM_ABS32"
+    return R_ARM_PCREL.get(t, f"type {t}")
+
+
+def _parse_info(path, elf):
+    sec = next((s for s in elf.sections if s.name == ".daisypack.info"), None)
+    if sec is None:
+        raise DaisypackError(f"stub {path}: no .daisypack.info section")
+    if sec.flags & SHF_ALLOC:
+        raise DaisypackError(f"stub {path}: .daisypack.info must not be "
+                             f"allocated (it is not part of the flashed bytes)")
+    raw = elf.section_bytes(sec)
+    if len(raw) < 8 or raw[:4] != INFO_MAGIC:
+        raise DaisypackError(f"stub {path}: .daisypack.info has no "
+                             f"'{INFO_MAGIC.decode()}' magic")
+    abi, size = struct.unpack_from("<HH", raw, 4)
+    if abi != STUB_ABI:
+        raise DaisypackError(f"stub {path}: ABI {abi}, but this daisypack "
+                             f"speaks ABI {STUB_ABI}")
+    if size < INFO_SIZE or len(raw) < size:
+        raise DaisypackError(f"stub {path}: .daisypack.info is {len(raw)} B and "
+                             f"claims {size} B; ABI {STUB_ABI} needs {INFO_SIZE}")
+    f = struct.unpack_from(INFO_FMT, raw, 0)
+    methods = {n for n in range(32) if f[3] >> n & 1}
+    ident = f[13].split(b"\0", 1)[0].decode("ascii", "replace")
+    return StubSelfInfo(abi, methods, f[4], list(f[5:13]), ident)
+
+
+def read_stub(path):
+    """Read and check a stub ELF against the stub contract (design 5.2).
+
+    Anything the packer could not rebase faithfully is refused here rather
+    than guessed at: a stub that is wrong is a stub-author bug, and the
+    output would fail on the target with no clue why.
+    """
+    path = Path(path)
+    elf = read_elf(path)
+    loads = [s for s in elf.segments if s.type == PT_LOAD and s.memsz]
+    if len(loads) != 1:
+        raise DaisypackError(f"stub {path}: needs exactly one loadable segment, "
+                             f"has {len(loads)}")
+    seg = loads[0]
+    if seg.vaddr != 0 or seg.paddr != 0:
+        raise DaisypackError(f"stub {path}: linked at {hexa(seg.vaddr)}; stubs "
+                             f"are linked at 0")
+    if seg.memsz != seg.filesz:
+        raise DaisypackError(f"stub {path}: {num(seg.memsz - seg.filesz)} B of "
+                             f".bss-like memory; stubs have no .data or .bss "
+                             f"(scratch is declared, not allocated)")
+    size = seg.filesz
+    image = elf.data[seg.offset:seg.offset + size]
+    for sec in elf.sections:
+        if not sec.flags & SHF_ALLOC or not sec.size:
+            continue
+        if sec.flags & SHF_WRITE or sec.type == SHT_NOBITS:
+            raise DaisypackError(f"stub {path}: writable section {sec.name}; "
+                                 f"stubs have no .data or .bss")
+        if not (0 <= sec.addr and sec.addr + sec.size <= size):
+            raise DaisypackError(f"stub {path}: section {sec.name} lies outside "
+                                 f"its loadable segment")
+    for sym in ("daisypack_entry", "daisypack_end"):
+        if sym not in elf.symbols:
+            raise DaisypackError(f"stub {path}: lacks symbol {sym}")
+    entry_off = elf.symbols["daisypack_entry"] & ~1
+    end_off = elf.symbols["daisypack_end"]
+    if entry_off != 0 or not elf.symbols["daisypack_entry"] & 1:
+        raise DaisypackError(f"stub {path}: daisypack_entry must be the Thumb "
+                             f"function at offset 0 (the head), not "
+                             f"{hexa(elf.symbols['daisypack_entry'])}")
+    if end_off != size or end_off & 3:
+        raise DaisypackError(f"stub {path}: daisypack_end {hexa(end_off)} must be "
+                             f"the 4-aligned end of the image ({hexa(size)})")
+    _check_head(path, image)
+    info = _parse_info(path, elf)
+    relocs, counts = _stub_relocs(path, elf, size)
+    salign = max([8] + [s.addralign for s in elf.sections
+                        if s.flags & SHF_ALLOC and s.size])
+    return StubInfo(path, True, size, entry_off, [], bytes(image), end_off,
+                    info, relocs, counts, salign)
+
+
+def _check_head(path, image):
+    """format.md section 1: B.N over {reserved u16, 'DPAK', header ptr}."""
+    if len(image) < 12:
+        raise DaisypackError(f"stub {path}: too small to hold the stub head")
+    bn, _res, magic = struct.unpack_from("<HH4s", image, 0)
+    if bn >> 11 != 0x1C:
+        raise DaisypackError(f"stub {path}: does not start with a B.N "
+                             f"(the stub head); got {bn:#06x}")
+    target = 4 + 2 * (bn & 0x7FF if not bn & 0x400 else (bn & 0x7FF) - 0x800)
+    if target < 12 or target >= len(image):
+        raise DaisypackError(f"stub {path}: head branch lands at {hexa(target)}")
+    if magic != b"DPAK":
+        raise DaisypackError(f"stub {path}: head magic {magic!r}, expected b'DPAK'")
+
+
+def _stub_relocs(path, elf, size):
+    """Collect the relocations that apply to the loadable image.
+
+    -q (--emit-relocs) keeps them in the final link, with r_offset a virtual
+    address, i.e. an offset into the image for a stub linked at 0.
+    """
+    by_index = {s.index: s for s in elf.sections}
+    relocs = []
+    counts = {}
+    for rs in elf.sections:
+        if rs.type == SHT_RELA:
+            raise DaisypackError(f"stub {path}: RELA section {rs.name}; ARM "
+                                 f"stubs use REL")
+        if rs.type != SHT_REL:
+            continue
+        target = by_index.get(rs.info)
+        if target is None or not target.flags & SHF_ALLOC:
+            continue  # relocations for debug/info sections: not flashed
+        for k in range(rs.size // 8):
+            r_off, r_info = _unpack("<II", elf.data, rs.offset + k * 8, "reloc")
+            rtype, sidx = r_info & 0xFF, r_info >> 8
+            if rtype in (R_ARM_NONE, R_ARM_V4BX):
+                continue
+            name = _reloc_name(rtype)
+            counts[name] = counts.get(name, 0) + 1
+            sym = elf.symtab[sidx] if sidx < len(elf.symtab) else None
+            sname = (sym.name if sym and sym.type != STT_SECTION
+                     else (by_index[sym.shndx].name if sym and
+                           sym.shndx in by_index else "?"))
+            where = f"stub {path}: {name} at {hexa(r_off)} against {sname or '?'}"
+            if not 0 <= r_off <= size - 4:
+                raise DaisypackError(f"{where}: outside the image")
+            if rtype in R_ARM_PCREL:
+                if sym is None or sym.shndx == SHN_UNDEF or sym.shndx == SHN_ABS:
+                    raise DaisypackError(f"{where}: PC-relative to something "
+                                         f"outside the stub")
+                continue
+            if rtype != R_ARM_ABS32:
+                raise DaisypackError(f"{where}: relocation type the packer "
+                                     f"does not rebase")
+            if sym is not None and sym.shndx == SHN_ABS:
+                if sym.name not in SCRATCH_SYMBOLS:
+                    raise DaisypackError(f"{where}: absolute symbol; only "
+                                         f"{', '.join(SCRATCH_SYMBOLS)} may be")
+                if sym.value != 0:
+                    raise DaisypackError(f"{where}: scratch symbols must be 0 "
+                                         f"in the stub, not {hexa(sym.value)}")
+                relocs.append(Reloc(r_off, rtype, sym.name, sym.name))
+            elif sym is None or sym.shndx == SHN_UNDEF:
+                raise DaisypackError(f"{where}: undefined symbol")
+            elif not (sym.shndx in by_index and
+                      by_index[sym.shndx].flags & SHF_ALLOC):
+                raise DaisypackError(f"{where}: target is not in the loadable "
+                                     f"image")
+            else:
+                relocs.append(Reloc(r_off, rtype, sname))
+    if not counts:
+        raise DaisypackError(f"stub {path}: no relocations; link it with -q "
+                             f"(--emit-relocs) so the packer can rebase it")
+    return relocs, counts
+
+
+def rebase_stub(stub, base, scratch):
+    """The stub's bytes as if linked at `base`, with scratch symbols bound.
+
+    scratch: {"daisypack_stack_top": addr, "daisypack_work": addr}. ABS32
+    words against in-stub symbols get += base; against a scratch symbol
+    (value 0 in the stub), += that symbol's address. Everything else is
+    place-relative within the stub and is already right.
+    """
+    out = bytearray(stub.image)
+    for r in stub.relocs:
+        if r.scratch:
+            if r.scratch not in scratch:
+                raise DaisypackError(f"stub refers to {r.scratch}, but no "
+                                     f"scratch was placed")
+            add = scratch[r.scratch]
+        else:
+            add = base
+        (w,) = struct.unpack_from("<I", out, r.offset)
+        struct.pack_into("<I", out, r.offset, (w + add) & 0xFFFFFFFF)
+    return bytes(out)
 
 
 def load_stub(profile, dry_run):
@@ -741,20 +993,7 @@ def load_stub(profile, dry_run):
         if not dry_run:
             raise DaisypackError(f"stub {path} not found (not built?)")
         return StubInfo(path, False, PLACEHOLDER_STUB_SIZE)
-    elf = read_elf(path)
-    loads = [s for s in elf.segments if s.type == PT_LOAD and s.filesz]
-    if not loads:
-        raise DaisypackError(f"stub {path}: no loadable bytes")
-    warns = []
-    base = min(s.vaddr for s in loads)
-    size = max(s.vaddr + s.filesz for s in loads) - base
-    if base != 0:
-        warns.append(f"stub is linked at {hexa(base)}, expected 0")
-    for sym in ("daisypack_entry", "daisypack_end"):
-        if sym not in elf.symbols:
-            warns.append(f"stub lacks symbol {sym}")
-    entry_off = elf.symbols.get("daisypack_entry", base) & ~1
-    return StubInfo(path, True, size, entry_off - base, warns)
+    return read_stub(path)
 
 
 # ---------------------------------------------------------------------------
@@ -852,12 +1091,21 @@ def _place_scratch(prof, stub, rows, secs, nobits, zero_secs):
         raise DaisypackError(f"profile {prof.name} [scratch]: memory {mem.name} is "
                              f"unavailable" + (f": {mem.why}" if mem.why else ""))
     methods = {r.method for r in rows}
-    work_method = max(sorted(methods), key=lambda m: SCRATCH_WORK_ESTIMATE.get(m, 0),
-                      default="")
-    work = SCRATCH_WORK_ESTIMATE.get(work_method, 0)
+    info = stub.info
+    if info is not None:
+        # The stub's own figures (.daisypack.info), per method id.
+        def need(m):
+            return info.work[_METHOD_IDS[m]] if _METHOD_IDS[m] < 8 else 0
+        stack = info.stack
+    else:
+        def need(m):
+            return SCRATCH_WORK_ESTIMATE.get(m, 0)
+        stack = SCRATCH_STACK_ESTIMATE
+    work_method = max(sorted(methods), key=need, default="")
+    work = need(work_method) if work_method else 0
     if not work:
         work_method = ""
-    size = align(SCRATCH_STACK_ESTIMATE + work, 8)
+    size = align(stack + work, 8)
     end = mem.limit & ~7
     start = end - size
     if start < mem.start:
@@ -890,8 +1138,8 @@ def _place_scratch(prof, stub, rows, secs, nobits, zero_secs):
                 f"app (e.g. .noinit or a hand-off block). Move it, or narrow "
                 f"[memory.{mem.name}] limit in the app config below it")
         shares.append((sec.name, "app startup re-creates it"))
-    return Scratch(start, end, mem.name, SCRATCH_STACK_ESTIMATE, work,
-                   work_method, True, sorted(shares))
+    return Scratch(start, end, mem.name, stack, work, work_method,
+                   info is None, sorted(shares))
 
 
 def plan(elf, config, stub):
@@ -998,6 +1246,18 @@ def plan(elf, config, stub):
                             sec.size))
     rows.sort(key=lambda r: r.lma)
 
+    # Every row's method must be one the stub decodes (design 6). Checked
+    # before compressing, so a mismatch fails fast.
+    if stub.info is not None:
+        for r in rows:
+            if _METHOD_IDS[r.method] not in stub.info.methods:
+                have = ", ".join(sorted(k for k, v in _METHOD_IDS.items()
+                                        if v in stub.info.methods))
+                raise DaisypackError(
+                    f"{' '.join(r.names)}: method {r.method} is not decoded by "
+                    f"stub {stub.path.name} (it has: {have}); choose another "
+                    f"method or a profile whose stub includes it")
+
     scratch = _place_scratch(prof, stub, rows, secs, nobits, zero_secs)
 
     # Entry vector (design 5.1).
@@ -1078,9 +1338,12 @@ def plan(elf, config, stub):
     xip_end = max((r[1] for r in runs), default=rs)
     cursor = max(vend if kind == "synthesised" else rs, xip_end)
 
-    stub_start = align(cursor, 8)
+    stub_start = align(cursor, stub.align)
     stub_end = stub_start + stub.size
-    header_addr = align(stub_end, 4)
+    header_addr = align(stub_end, 4)  # == stub_end for a real stub
+    if stub.present and scratch is None and any(r.scratch for r in stub.relocs):
+        raise DaisypackError(f"stub {stub.path.name} needs scratch RAM, but "
+                             f"profile {prof.name} declares no [scratch]")
     table_addr = header_addr + HEADER_SIZE
     pos = table_addr + ROW_SIZE * len(rows)
     for row in rows:
@@ -1143,7 +1406,12 @@ def format_report(lay):
     for start, end, names in lay.xip_runs:
         out.append(f"app XIP    {hexa(start)} .. {hexa(end)}   {' '.join(names)}")
     st = lay.stub
-    if st.present:
+    if st.present and st.info is not None:
+        meth = ", ".join(sorted(k for k, v in _METHOD_IDS.items()
+                                if v in st.info.methods))
+        sdesc = (f"{st.path.name} ({num(st.size)} B, '{st.info.id}', "
+                 f"ABI {st.info.abi}; decodes {meth})")
+    elif st.present:
         sdesc = f"{st.path.name} ({num(st.size)} B)"
     else:
         sdesc = (f"(not built: {st.path}; assumed {num(st.size)} B; "

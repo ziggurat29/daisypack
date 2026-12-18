@@ -9,6 +9,7 @@ import pytest
 import daisypack as dp
 from conftest import PROFILE_DIR, SCRIPT
 from elfbuild import Sec, write_elf
+from stubbuild import write_stub
 
 AXI = 0x24000000
 QSPI = 0x90040000
@@ -390,11 +391,10 @@ def test_cli_exit_codes(tmp_path):
 
 
 def test_cli_real_run_with_stub(tmp_path):
-    stub = tmp_path / "stub.elf"
-    write_elf(stub, [Sec(".text", 0, b"\0" * 64)],
-              [("daisypack_entry", 1, ".text"), ("daisypack_end", 64, ".text")])
+    _, slay = write_stub(tmp_path / "stub.elf")
     (tmp_path / "p.toml").write_text(
-        'stub = "stub.elf"\nvectors = "g_pfnVectors"\n[memory.ram]\nkind = "ram"\nstart = 0x24000000\nsize = 0x80000\n'
+        'stub = "stub.elf"\nvectors = "g_pfnVectors"\n[scratch]\nmemory = "ram"\nplace = "top"\n'
+        '[memory.ram]\nkind = "ram"\nstart = 0x24000000\nsize = 0x80000\n'
         '[memory.nv]\nkind = "nv"\nstart = 0x90000000\nsize = 0x800000\n'
         '[region]\nstart = 0x90040000\nlimit = 0x90100000\n', encoding="utf-8")
     elf = write_elf(tmp_path / "a.elf", ramapp_secs(), SYMS)
@@ -403,7 +403,10 @@ def test_cli_real_run_with_stub(tmp_path):
                    encoding="utf-8")
     r = run_cli("pack", str(elf), "-c", str(cfg))
     assert r.returncode == 1
-    assert "stub       0x90040008 .. 0x90040048" in r.stdout
+    end = 0x90040008 + slay["size"]
+    assert f"stub       0x90040008 .. 0x{end:08X}   stub.elf" in r.stdout
+    assert "decodes lz4, stored, xip, zero" in r.stdout
+    assert "stack 200 B" in r.stdout and "estimate" not in r.stdout
     assert "output ELF writing not implemented yet" in r.stderr
 
 

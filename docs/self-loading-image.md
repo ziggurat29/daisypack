@@ -623,15 +623,17 @@ section. The decoders a profile's stub includes are part of that profile.
 
 - **Decompression time** at reset clocks, and whether the stub should
   enable the I-cache. This is a per-board measurement.
-- **Stub build details**: how `common/`'s make fragment combines the core
-  loop, the decoders and a board's hooks into one ELF per profile; and how
-  `.daisypack.info` is laid out.
+- **Stub build details** are settled for the template stub
+  (`src/stubs/common/stub.mk`, `stub.ld`; `.daisypack.info` is the 80 B
+  `struct daisypack_info` in `daisypack_stub.h`). A board stub building
+  several profiles from one `hooks.c` is still to do.
 - **First-fit placement** into gaps between XIP sections, rather than
   strictly after the last one.
 - **Scratch placement.** For now, a profile's `[scratch]` table names a RAM
   range (`memory = "dtcm"`, `place = "top"`). The packer puts the scratch at
-  its top, sizes it from estimates (a 256 B stack, plus 2 KB if deflate is
-  used) until it reads the stub's `.daisypack.info`, and reports it on a
+  its top, sizes it from the stub's `.daisypack.info` (its stack, plus the
+  largest work area among the methods used; estimates of 256 B and 2 KB for
+  deflate stand in only when the stub is not built), and reports it on a
   `scratch` line. That line shows the range, its size and breakdown, and
   any app areas it harmlessly shares. The scratch top becomes a
   synthesised vector's SP. The packer refuses a scratch that overlaps a
