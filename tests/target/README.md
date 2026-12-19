@@ -32,11 +32,49 @@ python tests/target/run_target.py 'ram-*' badcrc-no-bl -v
 python tests/target/run_target.py flash-packed OUT.elf --profile stock-bl --read-diag
 ```
 
-Cases are named `<layout>-<profile>[-timing]` and `badcrc-<profile>`. They
-run with the `no-bl` cases first. The stock bootloader is then written once,
-before the first `stock-bl` case. Outputs go to `build/target/`
-(`<case>.elf`, `<case>.hex`). The exit status is 1 if any case fails, and 2
-for a usage error.
+The cases, for each profile (`no-bl` first, then `stock-bl`):
+
+| Case | Self-test layout | Stub | Expected |
+|---|---|---|---|
+| `ram-<p>`, `mixed-<p>` | `ram`, `mixed` | the profile's stub | app passes |
+| `ram-<p>-timing`, `mixed-<p>-timing` | `ram`, `mixed` | plus `ds_timing` | app passes; cycle count shown |
+| `regions-<p>` | `regions` | the profile's stub | app passes |
+| `simlc-ram-<p>`, `simlc-mixed-<p>` | `ram`, `mixed` | plus `ds_timing`, `ds_sim_launcher_caches` | app passes |
+| `nomaint-ram-no-bl` | `ram` | `ds_nomaint` in place of `ds_cache_handoff` and `ds_ccr_now`, plus the `simlc` components | app must NOT pass (negative control) |
+| `nomaint-mixed-no-bl` | `mixed` | as above | app passes |
+| `badcrc-<p>` | `ram` | the profile's stub; `table_crc` inverted | stub fails, app never runs |
+
+The layouts are described in `tests/apps/selftest/selftest.c`:
+
+- `ram`: everything in AXI SRAM. `.data` is copied by the app itself.
+- `mixed`: code runs in place; one function row in ITCM, one table each in
+  AXI SRAM and D2 SRAM, and a zero-filled section.
+- `regions`: code runs in place, and ten more rows reach every RAM the stub
+  can load: ITCM, the low part of DTCM, and D2 SRAM1, SRAM2 and SRAM3. A
+  24 KiB LZ4 row ends on the last byte of ITCM (`0x0000FFFF`), and an LZ4 row
+  ends on the last byte of D2 SRAM3 (`0x30047FFF`). Four rows are zero-filled
+  (ITCM, DTCM, SRAM1, SRAM2). A stored row, an LZ4 row and a zero-filled
+  row each start at an odd address and have an odd size. The app checks each
+  row by CRC-32 (or all zero), and reports a different check number for
+  each. `gen_tables.py` lists the rows.
+
+The `simlc` cases run the experiment stubs of `variants.mk`, which fake a
+launcher that left both caches on (`ds_sim_launcher_caches`; see
+`src/stubs/daisy-seed/NOTES.md`, section 8). `nomaint-ram-no-bl` is the
+negative control: with no hand-off cache maintenance, loaded code is still
+in the D-cache when the app fetches it, so the app must not pass. If it
+passes, the control proves nothing, and the case fails. `mixed` runs in place
+or from ITCM, which the L1 caches do not cover, so `nomaint-mixed-no-bl`
+passes.
+
+Each stub case works with all three stub modes of `--linked`. `prebuilt`
+uses the ld-built variant ELF (`make -C src/stubs/daisy-seed all
+experiments`). In `glue` and `table` mode the packer links the profile's
+components, with `--stub-add` and `--stub-remove` for the case, to the same
+component set as the variant (checked by the host tests).
+
+Outputs go to `build/target/` (`<case>.elf`, `<case>.hex`). The exit status is
+1 if any case fails, and 2 for a usage error.
 
 `flash-packed` puts any packed image on the board with the same preparation.
 If `DAISYPACK_BOOTLOADER_HEX` is unset for `stock-bl`, it assumes the
@@ -56,24 +94,67 @@ app writes them.
 3. `no-bl`: write the hex to internal flash. `stock-bl`: make sure the stock
    bootloader is in internal flash, then write the hex to QSPI with the
    external loader. Both connect with `mode=UR reset=HWrst`.
-4. Attach with `mode=HOTPLUG`. Set `RCC_AHB4ENR.BKPRAMEN` and `PWR_CR1.DBP`
-   by read-modify-write. Clear the diagnostic words and `boot_info.status`,
-   then reset (`-hardRst`; `--reset soft` uses `-rst`).
+4. Attach with `mode=HOTPLUG`, in one invocation:
+   - Set `RCC_AHB4ENR.BKPRAMEN` and `PWR_CR1.DBP` by read-modify-write.
+   - Poison (below).
+   - Clear the diagnostic words.
+   - Arm `boot_info` (below).
+   - Reset (`-hardRst`; `--reset soft` uses `-rst`).
 5. Wait 1 s (`no-bl`) or 4 s (`stock-bl`, which has a DFU window of about
    2 s). Then attach with HOTPLUG and read `boot_info` and the diagnostic
-   words.
+   words. If neither the app nor the stub has written a verdict yet, read
+   again each second for up to 4 s more, and note how long it took. The
+   `regions` app runs its checks in place from QSPI and needs about 4.5 s
+   under `stock-bl` [measured]. With `--settle`, there is one read only.
+
+### Poison
+
+A copy of the same data left by the previous run, or RAM that is already
+zero, could hide a stub that skipped a row. So before the reset, the runner
+writes `0xDEADBEEF` over each RAM row of the packed image. It reads the rows
+as `daisypack info` does, and takes every row except the in-place (XIP) ones,
+which the stub only verifies. For each row it writes the aligned word that
+holds the row's first byte and the one that holds its last byte. A row of
+4 KiB or more also gets one in the middle. A row at an odd address or with an
+odd size poisons the bytes next to it, too.
+
+The debugger can write D2 SRAM only while its bank clocks are on, so if any
+row is in D2 SRAM the runner first sets `RCC_AHB2ENR` bits 29 to 31 (SRAM1EN,
+SRAM2EN, SRAM3EN; address `0x580244DC`) by read-modify-write. `--dry-run`
+shows all of it. If the packed image does not exist yet, the dry run shows a
+placeholder in place of the poison words.
+
+### boot_info
+
+The `no-bl` stub (`ds_boot_info`) writes libDaisy's `boot_info` at the
+hand-off: `version` (`0x38800008`) is 3 (`DS_BOOT_VERSION_V6_1`) and `status`
+(`0x38800000`) is 0 (`INVALID`). So for `no-bl` the runner arms `status` with
+`0xFFFFFFFF` and `version` with 0, and a passing case must read back
+`version` 3 and `status` 0. That proves the hand-off reached backup SRAM. It
+matters most in the `simlc` cases, where the caches are on: a hand-off that
+left those words dirty in the D-cache would show here.
+
+For `stock-bl` the arming stays as before (`status` 0, `version` left alone).
+The stock bootloader reads `boot_info.status`, and a strange value could
+change its behaviour. The stub leaves `boot_info` alone in that profile, and
+the runner does not check it.
 
 ## Verdict
 
-| Word | Address | Pass case | `badcrc-*` |
-|---|---|---|---|
-| `DIAG_FAIL` | `0x38800FF0` | `0` | `0xFA110005` (table CRC) |
-| `DIAG_CYCLES` | `0x38800FF4` | printed (`-timing` stubs) | - |
-| `DIAG_APP_RESULT` | `0x38800FF8` | `0x600DF00D` | `0` (app never ran) |
+| Word | Address | Pass case | `badcrc-*` | `nomaint-ram-no-bl` |
+|---|---|---|---|---|
+| `DIAG_FAIL` | `0x38800FF0` | `0` | `0xFA110005` (table CRC) | - |
+| `DIAG_CYCLES` | `0x38800FF4` | printed (`-timing`, `simlc`, `nomaint` stubs) | - | - |
+| `DIAG_APP_RESULT` | `0x38800FF8` | `0x600DF00D` | `0` (app never ran) | anything but `0x600DF00D` |
+| `boot_info` | `0x38800000` | `no-bl`: `status` 0, `version` 3 | - | - |
 
 `0xBAD00000 | n` in `DIAG_APP_RESULT` means that self-test check `n`
-failed. Cycle counts are shown as cycles and as ms at 64 MHz. A `-timing`
-case that leaves no cycle count is only noted, not failed. Under `stock-bl`,
-a failed stub writes `boot_info.status = INF_TIMEOUT` (`0xB0074EFA`) and
-resets into the bootloader. The runner prints the status, so a `badcrc` run
-should show it.
+failed. Cycle counts are shown as cycles and as ms at 64 MHz. A case with
+`ds_timing` that leaves no cycle count is only noted, not failed. Under
+`stock-bl`, a failed stub writes `boot_info.status = INF_TIMEOUT`
+(`0xB0074EFA`) and resets into the bootloader. The runner prints the status,
+so a `badcrc` run should show it.
+
+The negative control (`nomaint-ram-no-bl`) passes when the app does not pass:
+the measured result is that no app result is written. If the app passes, the
+case fails, because the control then proves nothing.

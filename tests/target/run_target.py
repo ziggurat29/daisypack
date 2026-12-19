@@ -2,8 +2,9 @@
 """Hardware test runner for the Daisy Seed stubs (daisypack step 5).
 
 Packs the self-test app with each Daisy Seed stub variant, flashes the board
-through an ST-LINK with STM32_Programmer_CLI, resets it, and reads the
-diagnostic words the stub and the app leave in backup SRAM.
+through an ST-LINK with STM32_Programmer_CLI, poisons the RAM the stub must
+load, resets, and reads the diagnostic words the stub and the app leave in
+backup SRAM.
 
     run_target.py [CASE|GLOB ...] [--list] [--build] [--dry-run] [--no-board]
                   [--via-unpack]
@@ -43,10 +44,18 @@ DIAG_FAIL = 0x38800FF0
 DIAG_CYCLES = 0x38800FF4
 DIAG_APP_RESULT = 0x38800FF8
 DIAG_RESERVED = 0x38800FFC
+RCC_AHB2ENR = 0x580244DC          # RM0433: RCC base 0x58024400 + 0xDC
+RCC_AHB2ENR_D2SRAM_ALL = 7 << 29  # D2SRAM1EN, D2SRAM2EN, D2SRAM3EN
 RCC_AHB4ENR = 0x580244E0
 RCC_AHB4ENR_BKPRAMEN = 1 << 28
 PWR_CR1 = 0x58024800
 PWR_CR1_DBP = 1 << 8
+D2_SRAM = (0x30000000, 0x30048000)    # [start, end) of D2 SRAM1..3
+
+BOOT_VERSION_V6_1 = 3             # what ds_boot_info writes (libDaisy's boot_info)
+BOOT_STATUS_INVALID = 0
+POISON = 0xDEADBEEF
+POISON_MIDDLE_MIN = 4096          # rows this big also get a word in the middle
 
 APP_PASS = 0x600DF00D
 APP_FAIL_BASE = 0xBAD00000
@@ -54,6 +63,8 @@ FAIL_BASE = 0xFA110000
 FAIL_TABLE_CRC = FAIL_BASE | 5
 INF_TIMEOUT = 0xB0074EFA
 CORE_HZ = 64_000_000
+# seconds beyond a profile's wait to keep polling for a verdict (no --settle)
+EXTRA_WAIT = 4.0
 
 CUBE_DEFAULT = ("C:/Program Files/STMicroelectronics/STM32Cube/"
                 "STM32CubeProgrammer/bin/STM32_Programmer_CLI.exe")
@@ -68,11 +79,20 @@ class Prof:
     region: tuple    # [start, limit) of the packed image
     target: str      # "flash" (internal) or "qspi"
     wait: float      # seconds from reset to reading the diag words
+    # boot_info as armed before the reset: (status, version or None to leave)
+    arm_boot_info: tuple = (0, None)
+    # a passing run must leave boot_info as (status, version) (the stub wrote
+    # it at the hand-off); None when the stub does not write it
+    expect_boot_info: tuple = None
 
 
 PROFILES = {
-    "no-bl": Prof("no-bl", (0x08000000, 0x08020000), "flash", 1.0),
-    # the stock bootloader's DFU window is about 2 s before it jumps
+    # ds_boot_info writes version 3, status INVALID: armed with the opposite,
+    # so that a hand-off that never reached backup SRAM shows
+    "no-bl": Prof("no-bl", (0x08000000, 0x08020000), "flash", 1.0,
+                  (0xFFFFFFFF, 0), (BOOT_STATUS_INVALID, BOOT_VERSION_V6_1)),
+    # the stock bootloader's DFU window is about 2 s before it jumps; it
+    # reads boot_info.status, so that stays 0 and the stub leaves it alone
     "stock-bl": Prof("stock-bl", (0x90040000, 0x907FF000), "qspi", 4.0),
 }
 # no-bl first: the stock bootloader is written once, and stays on the board.
@@ -90,13 +110,28 @@ class RunnerError(Exception):
 class Case:
     name: str
     profile: str     # key of PROFILES
-    layout: str      # "ram" or "mixed"
-    timing: bool     # use the -timing stub variant
-    expect: str      # "pass", or "table_crc" (corrupted image, stub must fail)
+    layout: str      # "ram", "mixed" or "regions"
+    suffix: str = ""  # the stub variant is daisy-seed-<profile><suffix> (a
+    #                   prebuilt ld variant, see variants.mk)
+    # The same stub, linked by the packer (--linked glue|table): the
+    # profile's components, plus these, less those. Must name the same
+    # component set as the variant.
+    add: tuple = ()
+    remove: tuple = ()
+    flags: tuple = ()  # further pack options for a linked stub
+    # "pass": the app must pass
+    # "table_crc": corrupted image, the stub must fail
+    # "no_pass": negative control, the app must NOT pass
+    expect: str = "pass"
+    what: str = ""    # what the case is for, for --list
+
+    @property
+    def timing(self):
+        return "ds_timing" in self.add
 
     @property
     def variant(self):
-        return f"daisy-seed-{self.profile}" + ("-timing" if self.timing else "")
+        return f"daisy-seed-{self.profile}{self.suffix}"
 
     @property
     def stub(self):
@@ -119,9 +154,19 @@ class Case:
         return f"{OUT_DIR}/{self.name}.hex"
 
     def describe(self):
-        what = ("stub must fail: table_crc corrupted" if self.expect == "table_crc"
-                else "app must pass")
-        return f"{self.layout} layout, stub {self.variant}; {what}"
+        outcome = {"pass": "app must pass",
+                   "table_crc": "stub must fail: table_crc corrupted",
+                   "no_pass": "negative control: app must NOT pass"}[self.expect]
+        extra = f"; {self.what}" if self.what else ""
+        return f"{self.layout} layout, stub {self.variant}; {outcome}{extra}"
+
+
+# Stub components of the launcher-left-caches-on cases (variants.mk)
+SIMLC = ("ds_timing", "ds_sim_launcher_caches")
+# No cache maintenance at all: ds_nomaint stands in for ds_cache_handoff (and
+# so ds_ccr_now, which only the handoff pulls in)
+NOMAINT = ("ds_nomaint",) + SIMLC
+NOMAINT_REMOVE = ("ds_cache_handoff", "ds_ccr_now")
 
 
 def all_cases():
@@ -130,8 +175,27 @@ def all_cases():
         for layout in ("ram", "mixed"):
             for timing in (False, True):
                 name = f"{layout}-{prof}" + ("-timing" if timing else "")
-                out.append(Case(name, prof, layout, timing, "pass"))
-        out.append(Case(f"badcrc-{prof}", prof, "ram", False, "table_crc"))
+                out.append(Case(name, prof, layout,
+                                "-timing" if timing else "",
+                                ("ds_timing",) if timing else ()))
+        out.append(Case(f"regions-{prof}", prof, "regions",
+                        what="rows in every RAM, at RAM edges, odd, zero-filled"))
+        # a launcher that left the caches on (ds_sim_launcher_caches)
+        for layout in ("ram", "mixed"):
+            out.append(Case(f"simlc-{layout}-{prof}", prof, layout, "-simlc", SIMLC,
+                            what="the launcher left the caches on"))
+        if prof == "no-bl":
+            # negative control: no cache maintenance. ram loads code the app
+            # runs, so the stale D-cache breaks it; mixed runs in place or from
+            # ITCM, which the L1 caches do not cover, and passes.
+            flags = ("--unsafe-no-cache-maintenance",)
+            out.append(Case(f"nomaint-ram-{prof}", prof, "ram", "-simlc-nomaint",
+                            NOMAINT, NOMAINT_REMOVE, flags, "no_pass",
+                            "no cache maintenance, the launcher left the caches on"))
+            out.append(Case(f"nomaint-mixed-{prof}", prof, "mixed", "-simlc-nomaint",
+                            NOMAINT, NOMAINT_REMOVE, flags, "pass",
+                            "no cache maintenance, but nothing here needs it"))
+        out.append(Case(f"badcrc-{prof}", prof, "ram", expect="table_crc"))
     return out
 
 
@@ -220,6 +284,34 @@ def corrupt_table_crc(packed):
     struct.pack_into("<I", data, off, new)
     Path(packed).write_bytes(bytes(data))
     return addr, off, old, new
+
+
+# ---------------------------------------------------------------------------
+# Poison: the RAM the stub must load, overwritten before the reset
+
+def ram_rows(packed):
+    """[(address, size)] of the RAM rows of a packed image, as `daisypack
+    info` reads them: every row but the in-place (XIP) ones, which the stub
+    only verifies."""
+    pi = dp.inspect_packed(dp.read_elf(packed))
+    if pi is None:
+        raise RunnerError(f"{packed}: not a packed image")
+    return [(r.lma, r.size) for r in pi.rows
+            if r.method != dp.METHOD_IN_PLACE and r.size]
+
+
+def poison_addrs(rows):
+    """Sorted, distinct word addresses to overwrite with POISON: for each
+    row the aligned word holding its first byte and the one holding its last
+    byte (so an odd start or end is covered, and the bytes around it are
+    poisoned too), and for a large row one in the middle."""
+    out = set()
+    for addr, size in rows:
+        out.add(addr & ~3)
+        out.add((addr + size - 1) & ~3)
+        if size >= POISON_MIDDLE_MIN:
+            out.add((addr + size // 2) & ~3)
+    return sorted(out)
 
 
 # ---------------------------------------------------------------------------
@@ -353,7 +445,7 @@ class Runner:
         return parse_r32(self.cube(CONN_HOT, args, what))
 
     def _rmw(self, words, addr, bit, name):
-        """-w32 args setting `bit` in a register read just before."""
+        """-w32 args setting `bit` (a mask) in a register read just before."""
         v = words.get(addr)
         if v is None:
             if not self.dry:
@@ -374,16 +466,33 @@ class Runner:
             self.flash_state = "bootloader"
         self.flash_qspi(hexpath, "write QSPI")
 
-    def arm_and_reset(self):
-        """Clear the diag words and boot_info.status, then reset."""
-        regs = self.read_regs([RCC_AHB4ENR, PWR_CR1], "read RCC/PWR")
-        args = (self._rmw(regs, RCC_AHB4ENR, RCC_AHB4ENR_BKPRAMEN, "RCC_AHB4ENR")
-                + self._rmw(regs, PWR_CR1, PWR_CR1_DBP, "PWR_CR1"))
-        for a in (DIAG_FAIL, DIAG_CYCLES, DIAG_APP_RESULT, DIAG_RESERVED,
-                  BOOT_INFO_STATUS):
+    def arm_and_reset(self, prof, poison=()):
+        """Poison the RAM rows (word addresses in `poison`), clear the diag
+        words, arm boot_info as the profile says, then reset."""
+        # None: the rows are not known (a dry run before the first pack)
+        unknown = poison is None
+        poison = [] if unknown else list(poison)
+        d2 = unknown or any(D2_SRAM[0] <= a < D2_SRAM[1] for a in poison)
+        # the debugger can write D2 SRAM only with its bank clocks on
+        want = [RCC_AHB4ENR, PWR_CR1] + ([RCC_AHB2ENR] if d2 else [])
+        regs = self.read_regs(want, "read RCC/PWR")
+        args = []
+        if d2:
+            args += self._rmw(regs, RCC_AHB2ENR, RCC_AHB2ENR_D2SRAM_ALL, "RCC_AHB2ENR")
+        args += (self._rmw(regs, RCC_AHB4ENR, RCC_AHB4ENR_BKPRAMEN, "RCC_AHB4ENR")
+                 + self._rmw(regs, PWR_CR1, PWR_CR1_DBP, "PWR_CR1"))
+        for a in poison:
+            args += ["-w32", _h(a), _h(POISON)]
+        if unknown:
+            args += ["-w32", "<each row's first, last (and middle) word>", _h(POISON)]
+        for a in (DIAG_FAIL, DIAG_CYCLES, DIAG_APP_RESULT, DIAG_RESERVED):
             args += ["-w32", _h(a), _h(0)]
+        status, version = prof.arm_boot_info
+        args += ["-w32", _h(BOOT_INFO_STATUS), _h(status)]
+        if version is not None:
+            args += ["-w32", _h(BOOT_INFO_VERSION), _h(version)]
         args += ["-hardRst"] if self.reset == "hard" else ["-rst"]
-        self.cube(CONN_HOT, args, "clear diag words and reset")
+        self.cube(CONN_HOT, args, "poison rows, clear diag words and reset")
 
     def read_diag(self):
         regs = self.read_regs([RCC_AHB4ENR], "read RCC")
@@ -401,10 +510,23 @@ class Runner:
                               + ", ".join(_h(a) for a in missing))
         return Diag(*(w[a] for a in need))
 
-    def run_and_read(self, prof):
-        self.arm_and_reset()
-        self.wait(self.settle if self.settle is not None else prof.wait)
-        return self.read_diag()
+    def run_and_read(self, prof, poison=()):
+        """Reset, wait, read. With no --settle, while neither the app nor the
+        stub has written a verdict yet, read again each second up to
+        EXTRA_WAIT more: the regions app's checks, run in place from QSPI,
+        take a little longer than the stock-bl wait [measured]."""
+        self.arm_and_reset(prof, poison)
+        waited = self.settle if self.settle is not None else prof.wait
+        self.wait(waited)
+        d = self.read_diag()
+        while (d is not None and self.settle is None and not d.app and not d.fail
+               and waited < prof.wait + EXTRA_WAIT):
+            self.wait(1.0)
+            waited += 1.0
+            d = self.read_diag()
+        if d is not None and waited > prof.wait and (d.app or d.fail):
+            self.say(f"    note: verdict written only after {waited:g} s")
+        return d
 
 
 # ---------------------------------------------------------------------------
@@ -418,7 +540,8 @@ class Result:
 
 
 def verdict(case, d):
-    """(passed, reasons). A missing cycle count is only noted."""
+    """(passed, reasons). A missing cycle count is only noted. A reason on a
+    passing "no_pass" case is also only a note."""
     why = []
     if case.expect == "pass":
         if d.app != APP_PASS:
@@ -428,10 +551,27 @@ def verdict(case, d):
                 else _h(d.app)))
         if d.fail:
             why.append(f"stub failure {_h(d.fail)}")
+        want = PROFILES[case.profile].expect_boot_info
+        if want is not None and (d.status, d.version) != want:
+            why.append(f"boot_info (status {_h(d.status)}, version {d.version}), "
+                       f"expected (status {_h(want[0])}, version {want[1]}) "
+                       f"written at the hand-off")
         ok = not why
         if case.timing and not d.cycles:
             why.append("note: the timing stub left no cycle count")
         return ok, why
+    elif case.expect == "no_pass":
+        # negative control: the stub, with no cache maintenance, must
+        # let the app break. Anything but a pass is the expected result.
+        if d.app == APP_PASS:
+            why.append("the app PASSED; the control stub was meant to break it "
+                       "(the control proves nothing)")
+        else:
+            why.append("as expected, app result " + (
+                "not written" if d.app == 0 else
+                f"check {d.app & 0xFFFFF} failed" if d.app & 0xFFF00000 == APP_FAIL_BASE
+                else _h(d.app)))
+        return d.app != APP_PASS, why
     else:
         if d.fail != FAIL_TABLE_CRC:
             why.append(f"DIAG_FAIL {_h(d.fail)}, expected {_h(FAIL_TABLE_CRC)}")
@@ -445,14 +585,19 @@ STUB_LIBRARY = "build/stubs/daisy-seed/daisy-seed.a"
 
 def stub_args(case, linked):
     """The pack options for the case's stub: the prebuilt ld variant, or
-    (--linked) a stub linked by daisypack from the component library, with
-    the profile's components and ds_timing for a -timing case. `linked` is
-    False, or the extra pack options as a list ([] for the default glue
-    mode)."""
+    (--linked) a stub linked by daisypack from the component library: the
+    profile's components, with the case's additions and removals (the same
+    component set as the variant). `linked` is False, or the extra pack
+    options as a list ([] for the default glue mode)."""
     if linked is False:
         return ["--stub", case.stub], case.stub
-    extra = ["--stub-add", "ds_timing"] if case.timing else []
-    return ["--stub-library", STUB_LIBRARY] + extra + list(linked), STUB_LIBRARY
+    extra = []
+    for c in case.add:
+        extra += ["--stub-add", c]
+    for c in case.remove:
+        extra += ["--stub-remove", c]
+    return (["--stub-library", STUB_LIBRARY] + extra + list(case.flags)
+            + list(linked)), STUB_LIBRARY
 
 
 def pack_case(case, r, linked=False, via_unpack=False):
@@ -508,7 +653,10 @@ def run_case(case, r, bootloader, no_board, linked=False, via_unpack=False):
         if no_board:
             return Result(case, "PACKED")
         r.prepare(prof, case.hexfile, bootloader)
-        d = r.run_and_read(prof)
+        packed = ROOT / case.packed
+        poison = None if r.dry and not packed.is_file() else \
+            poison_addrs(ram_rows(packed))
+        d = r.run_and_read(prof, poison)
     except RunnerError as e:
         return Result(case, "FAIL", str(e).splitlines())
     if d is None:
@@ -521,9 +669,12 @@ def build(r):
     docker = shutil.which("docker")
     if docker is None and not r.dry:
         raise RunnerError("docker not found on PATH")
-    for d in ("src/stubs/daisy-seed", "tests/apps/selftest"):
+    # the stubs: the archive and the shipped variants, and the experiment
+    # variants (the prebuilt simlc and nomaint cases use their ELFs)
+    for d, targets in (("src/stubs/daisy-seed", ["all", "experiments"]),
+                       ("tests/apps/selftest", [])):
         r.run([docker or "docker", "run", "--rm", "-v", f"{ROOT}:/w", "-w", "/w",
-               "ds3-arm", "make", "-C", d], f"build {d}")
+               "ds3-arm", "make", "-C", d, *targets], f"build {d}")
 
 
 BOOTLOADER_PLACEHOLDER = "<DAISYPACK_BOOTLOADER_HEX>"
@@ -623,7 +774,8 @@ def main_flash_packed(argv):
     ap.add_argument("packed", metavar="PACKED.elf")
     ap.add_argument("--profile", required=True, choices=sorted(PROFILES))
     ap.add_argument("--read-diag", action="store_true",
-                    help="clear the diag words, reset, wait and read them")
+                    help="poison the RAM rows, clear the diag words, reset, "
+                         "wait and read them")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--reset", choices=("hard", "soft"), default="hard")
     ap.add_argument("--settle", type=float, metavar="S")
@@ -651,7 +803,7 @@ def main_flash_packed(argv):
             write_hex(packed, hexpath, prof.region)
         r.prepare(prof, hexpath, bl)
         if a.read_diag:
-            d = r.run_and_read(prof)
+            d = r.run_and_read(prof, None if r.dry else poison_addrs(ram_rows(packed)))
             for ln in d.lines() if d else []:
                 print(f"  {ln}")
         else:

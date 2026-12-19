@@ -36,7 +36,7 @@ GPIOC_MODER, GPIOC_BSRR = 0x58020800, 0x58020818
 DWT_CYCCNT = 0xE0001004
 
 REGION = {"stock-bl": 0x90040000, "no-bl": 0x08000000}
-LAYOUTS = ("ram", "mixed")
+LAYOUTS = ("ram", "mixed", "regions")
 VARIANTS = [(host, timing) for host in ("stock-bl", "no-bl")
             for timing in (False, True)]
 
@@ -175,9 +175,11 @@ def test_rows_loaded(tmp_path_factory, layout):
             bytes(ie.section_bytes(s)), s.name
         checked += 1
     assert checked >= 3
-    if layout == "mixed":
-        zb = next(s for s in daisypack.nobits_sections(ie) if s.name == ".zero_buf")
-        assert bytes(emu.uc.mem_read(zb.addr, zb.size)) == bytes(zb.size)
+    zeroed = [s for s in daisypack.nobits_sections(ie)
+              if s.name == ".zero_buf" or s.name.startswith(".z_")]
+    assert len(zeroed) == {"ram": 0, "mixed": 1, "regions": 4}[layout]
+    for zb in zeroed:
+        assert bytes(emu.uc.mem_read(zb.addr, zb.size)) == bytes(zb.size), zb.name
 
 
 # ---------------------------------------------------------------------------

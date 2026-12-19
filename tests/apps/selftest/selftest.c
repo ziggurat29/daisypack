@@ -5,15 +5,31 @@
  * diagnostic word in backup SRAM, then blinks the LED (PC7): 1 Hz on pass,
  * 5 Hz on fail.
  *
- * Two layouts, chosen by -DLAYOUT_MIXED (see ram.ld and mixed.ld):
- *   ram    everything in AXI SRAM, .data copied from AXI SRAM to DTCM
- *   mixed  vectors and code run in place; functions in ITCM, a table in D2
- *          SRAM, one in AXI SRAM, and a section the stub must zero-fill
+ * Three layouts, chosen by -DLAYOUT_MIXED or -DLAYOUT_REGIONS (see ram.ld,
+ * mixed.ld and regions.ld):
+ *   ram      everything in AXI SRAM, .data copied from AXI SRAM to DTCM
+ *   mixed    vectors and code run in place; functions in ITCM, a table in D2
+ *            SRAM, one in AXI SRAM, and a section the stub must zero-fill
+ *   regions  vectors and code run in place; ten rows that between them reach
+ *            ITCM, DTCM and D2 SRAM1/2/3, rows at the very end of ITCM and
+ *            D2 SRAM3, rows at odd addresses with odd sizes, and zero-filled
+ *            rows (gen_tables.py lists them)
+ *
+ * Check numbers (0 is a pass; the first failing check is reported):
+ *   1 .data   2 .bss   3 compressible table   4 incompressible table
+ *   5-7 ITCM functions (mixed)   8 zero-filled section (mixed)
+ *   regions: 1 and 2 as above, then
+ *   9 SRAM2 stored   10 SRAM3 lz4, ends at the last byte   11 DTCM stored
+ *   12 ITCM big lz4, ends at the last byte   13 ITCM zero   14 DTCM zero
+ *   15 SRAM2 zero   16 odd stored   17 odd lz4   18 odd zero
  */
 #include <stdint.h>
 
 #include "daisy_seed_diag.h"
 #include "tables.h"
+#ifdef LAYOUT_REGIONS
+#include "regions.h"
+#endif
 
 extern uint32_t _sidata, _sdata, _edata, _sbss, _ebss;
 extern void (*const g_pfnVectors[])(void);
@@ -57,6 +73,54 @@ static uint32_t crc32(const uint8_t *p, uint32_t n)
     return ~c;
 }
 
+#ifdef LAYOUT_REGIONS
+static int all_zero(const volatile uint8_t *p, uint32_t n)
+{
+    while (n--) {
+        if (*p++ != 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Checks 9 to 18; 0 if all is well. */
+static uint32_t check_regions(void)
+{
+    if (crc32(r_s2_tbl, R_S2_TBL_SIZE) != R_S2_TBL_CRC) {
+        return 9;
+    }
+    if (crc32(r_s3_tbl, R_S3_TBL_SIZE) != R_S3_TBL_CRC) {
+        return 10;
+    }
+    if (crc32(r_dtcm_tbl, R_DTCM_TBL_SIZE) != R_DTCM_TBL_CRC) {
+        return 11;
+    }
+    if (crc32(r_itcm_big, R_ITCM_BIG_SIZE) != R_ITCM_BIG_CRC) {
+        return 12;
+    }
+    if (!all_zero(z_itcm_zero, R_ITCM_ZERO_SIZE)) {
+        return 13;
+    }
+    if (!all_zero(z_dtcm_zero, R_DTCM_ZERO_SIZE)) {
+        return 14;
+    }
+    if (!all_zero(z_s2_zero, R_S2_ZERO_SIZE)) {
+        return 15;
+    }
+    if (crc32(r_odd_stored, R_ODD_STORED_SIZE) != R_ODD_STORED_CRC) {
+        return 16;
+    }
+    if (crc32(r_odd_lz4, R_ODD_LZ4_SIZE) != R_ODD_LZ4_CRC) {
+        return 17;
+    }
+    if (!all_zero(z_odd_zero, R_ODD_ZERO_SIZE)) {
+        return 18;
+    }
+    return 0;
+}
+#endif
+
 /* Returns 0 if all is well, else the number of the first failing check. */
 static uint32_t run_checks(void)
 {
@@ -70,6 +134,9 @@ static uint32_t run_checks(void)
             return 2; /* .bss */
         }
     }
+#ifdef LAYOUT_REGIONS
+    return check_regions();
+#else
     if (crc32(tbl_comp, TBL_COMP_SIZE) != TBL_COMP_CRC) {
         return 3; /* compressible table */
     }
@@ -98,6 +165,7 @@ static uint32_t run_checks(void)
     }
 #endif
     return 0;
+#endif
 }
 
 /* Roughly 1 ms per 21000 iterations at 64 MHz. */

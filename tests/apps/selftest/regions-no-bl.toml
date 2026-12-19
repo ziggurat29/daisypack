@@ -1,0 +1,48 @@
+# Self-test app, layout "regions", with no bootloader (image in internal
+# flash). Vectors, reset handler and check code run in place from internal
+# flash (the packer patches the vector table). The other rows reach ITCM, the
+# low part of DTCM and D2 SRAM1/2/3, including their last bytes, odd
+# addresses and odd sizes, and zero-filled NOBITS sections.
+profile = "daisy-seed-no-bl"
+
+[defaults]
+method = "lz4"
+
+[sections.".text"]          # in place: verify-only row
+verify = true
+
+[sections.".r_itcm_big"]    # 24 KiB, ends at the last byte of ITCM
+method = "lz4"
+verify = true
+
+[sections.".r_dtcm_tbl"]
+method = "stored"
+verify = true
+
+[sections.".r_s2_tbl"]      # starts at the first byte of D2 SRAM2
+method = "stored"
+verify = true
+
+[sections.".r_s3_tbl"]      # ends at the last byte of D2 SRAM3
+method = "lz4"
+verify = true
+
+[sections.".r_odd_stored"]  # odd address, odd size
+method = "stored"
+verify = true
+
+[sections.".r_odd_lz4"]     # odd address, odd size
+method = "lz4"
+verify = true
+
+[sections.".z_itcm_zero"]   # NOBITS, opted into zero-fill; the app checks each
+zero = true
+
+[sections.".z_dtcm_zero"]
+zero = true
+
+[sections.".z_s2_zero"]
+zero = true
+
+[sections.".z_odd_zero"]    # odd address, odd size
+zero = true

@@ -93,12 +93,17 @@ def test_write_hex_outside_region(tmp_path):
 def test_cases():
     cases = rt.all_cases()
     names = [c.name for c in cases]
-    assert len(names) == len(set(names)) == 10
+    assert len(names) == len(set(names)) == 18
     for prof in ("stock-bl", "no-bl"):
         for layout in ("ram", "mixed"):
             for t in ("", "-timing"):
                 assert f"{layout}-{prof}{t}" in names
+            assert f"simlc-{layout}-{prof}" in names
+        assert f"regions-{prof}" in names
         assert f"badcrc-{prof}" in names
+    # the negative control is no-bl only
+    assert "nomaint-ram-no-bl" in names and "nomaint-mixed-no-bl" in names
+    assert not [n for n in names if n.startswith("nomaint") and n.endswith("stock-bl")]
     # no-bl first, so the bootloader is written once and stays
     profs = [c.profile for c in cases]
     assert profs == sorted(profs, key=rt.PROFILE_ORDER.index)
@@ -110,6 +115,55 @@ def test_cases():
     assert c.packed == "build/target/mixed-stock-bl-timing.elf"
     bad = next(c for c in cases if c.name == "badcrc-no-bl")
     assert bad.expect == "table_crc" and bad.variant == "daisy-seed-no-bl"
+    reg = next(c for c in cases if c.name == "regions-stock-bl")
+    assert reg.variant == "daisy-seed-stock-bl" and reg.layout == "regions"
+    assert reg.app == "build/apps/selftest/selftest-regions-stock-bl.elf"
+    assert reg.config == "tests/apps/selftest/regions-stock-bl.toml"
+    # every case's app and config exist in the repo, and its prebuilt variant
+    # is named in variants.mk
+    mk = (ROOT / "src/stubs/daisy-seed/variants.mk").read_text(encoding="utf-8")
+    for c in cases:
+        assert (ROOT / c.config).is_file(), c.config
+        assert f"COMPS_{c.variant} :=" in mk, c.variant
+
+
+def test_case_stub_components_match_variants_mk():
+    """A case's linked stub (profile components, plus `add`, less `remove`)
+    is meant to have the component set of its ld variant."""
+    import stubvariants as sv
+    ld = {n: set(comps) for n, comps, _ in sv.variants()}
+    base = {"no-bl": {"ds_d2sram_clock", "ds_boot_info", "ds_fpu_enable",
+                      "ds_fail_blink", "ds_cache_handoff"},
+            "stock-bl": {"ds_d2sram_clock", "ds_fail_dfu", "ds_cache_handoff"}}
+    for c in rt.all_cases():
+        linked = (base[c.profile] | set(c.add)) - set(c.remove)
+        want = {x for x in ld[c.variant] if x.startswith("ds_")}
+        # helpers (ds_bkp, ds_cache_util, ds_ccr_now) are pulled in by symbol
+        # in a linked stub, and the variant lists them
+        helpers = {"ds_bkp", "ds_cache_util", "ds_ccr_now"}
+        assert linked == want - helpers, c.name
+    nm = next(c for c in rt.all_cases() if c.name == "nomaint-ram-no-bl")
+    assert nm.expect == "no_pass" and "--unsafe-no-cache-maintenance" in nm.flags
+    assert next(c for c in rt.all_cases() if c.name == "nomaint-mixed-no-bl").expect == "pass"
+
+
+def test_stub_args():
+    cases = {c.name: c for c in rt.all_cases()}
+    nm = cases["nomaint-ram-no-bl"]
+    args, f = rt.stub_args(nm, [])
+    assert f == rt.STUB_LIBRARY
+    assert args == ["--stub-library", rt.STUB_LIBRARY,
+                    "--stub-add", "ds_nomaint", "--stub-add", "ds_timing",
+                    "--stub-add", "ds_sim_launcher_caches",
+                    "--stub-remove", "ds_cache_handoff", "--stub-remove", "ds_ccr_now",
+                    "--unsafe-no-cache-maintenance"]
+    args, f = rt.stub_args(nm, ["--stub-table"])
+    assert args[-1] == "--stub-table"
+    args, f = rt.stub_args(nm, False)
+    assert args == ["--stub", "build/stubs/daisy-seed/daisy-seed-no-bl-simlc-nomaint/"
+                    "daisy-seed-no-bl-simlc-nomaint.elf"]
+    assert rt.stub_args(cases["regions-no-bl"], [])[0] == \
+        ["--stub-library", rt.STUB_LIBRARY]
 
 
 def test_select_cases():
@@ -167,6 +221,61 @@ def test_corrupt_not_packed(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# Poison
+
+def test_poison_addrs():
+    # aligned row: first word, last word, nothing else (small)
+    assert rt.poison_addrs([(0x24000000, 0x100)]) == [0x24000000, 0x240000FC]
+    # odd start and odd size: the words holding the first and last bytes
+    # 0x30000001..0x300003E9 -> words 0x30000000 and 0x300003E8
+    assert rt.poison_addrs([(0x30000001, 1001)]) == [0x30000000, 0x300003E8]
+    # a one-byte row is one word; an end exactly on a word boundary
+    assert rt.poison_addrs([(0x30047FFF, 1)]) == [0x30047FFC]
+    assert rt.poison_addrs([(0x0000FFFC, 4)]) == [0x0000FFFC]
+    # a row that ends on the last byte of ITCM, and is large: a middle word too
+    got = rt.poison_addrs([(0x10000 - 24576, 24576)])
+    assert got == [0xA000, 0xA000 + 12288, 0xFFFC]
+    # distinct and sorted across rows that share a word
+    assert rt.poison_addrs([(0x30002003, 3001), (0x30000001, 10),
+                            (0x30000009, 3)]) == \
+        [0x30000000, 0x30000008, 0x30002000, 0x30002BB8]
+    assert rt.poison_addrs([]) == []
+
+
+def test_ram_rows_skips_in_place(tmp_path):
+    from test_writer import xip_app, QSPI
+    secs, syms, toml = xip_app()
+    _inp, out, lay = pack(tmp_path, secs, syms, toml)
+    rows = rt.ram_rows(out)
+    assert rows
+    # the in-place (QSPI) rows are verify-only, never poisoned
+    assert all(not QSPI <= a < QSPI + 0x100000 for a, _ in rows)
+    assert (0x24002000, 0x81) in rows            # an odd size, in RAM
+    pi = dp.inspect_packed(dp.read_elf(out))
+    assert any(r.method == dp.METHOD_IN_PLACE for r in pi.rows)
+    assert len(rows) == sum(r.method != dp.METHOD_IN_PLACE for r in pi.rows)
+    # the odd-size row's last byte is 0x24002080, in the word at ...2080
+    assert 0x24002080 in rt.poison_addrs(rows)
+
+
+def test_ram_rows_odd_row(tmp_path):
+    """An odd-address, odd-size stored row and a zero row, as read back."""
+    from elfbuild import Sec
+    from test_writer import blob, DTCM
+    secs, syms, toml = ram_app()
+    secs.append(Sec(".odd", DTCM + 0x4001, blob(1001, 9)))
+    secs.append(Sec(".oddz", DTCM + 0x5005, nobits=777))
+    toml += ('[sections.".odd"]\nmethod = "stored"\n'
+             '[sections.".oddz"]\nzero = true\n')
+    _inp, out, _lay = pack(tmp_path, secs, syms, toml)
+    rows = rt.ram_rows(out)
+    assert (DTCM + 0x4001, 1001) in rows and (DTCM + 0x5005, 777) in rows
+    pw = rt.poison_addrs(rows)
+    for a in (DTCM + 0x4000, DTCM + 0x43E8, DTCM + 0x5004, DTCM + 0x530C):
+        assert a in pw
+
+
+# ---------------------------------------------------------------------------
 # STM32_Programmer_CLI output and the verdict
 
 R32_SAMPLE = """\
@@ -202,8 +311,8 @@ def test_parse_r32():
     assert 0x450 not in w and len(w) == 7
 
 
-def diag(app=0, fail=0, cycles=0, status=0):
-    return rt.Diag(status, 0, 3, fail, cycles, app)
+def diag(app=0, fail=0, cycles=0, status=0, version=3):
+    return rt.Diag(status, 0, version, fail, cycles, app)
 
 
 def test_verdict():
@@ -228,6 +337,42 @@ def test_verdict():
     assert not ok
 
 
+def test_verdict_boot_info_no_bl():
+    """no-bl: the hand-off hook writes version 3 and status 0 over what was
+    armed (status 0xFFFFFFFF, version 0), and a pass requires both."""
+    cases = {c.name: c for c in rt.all_cases()}
+    assert rt.PROFILES["no-bl"].arm_boot_info == (0xFFFFFFFF, 0)
+    for name in ("regions-no-bl", "simlc-ram-no-bl", "nomaint-mixed-no-bl"):
+        ok, why = rt.verdict(cases[name], diag(app=rt.APP_PASS, cycles=1))
+        assert ok and not why, name
+        ok, why = rt.verdict(cases[name], diag(app=rt.APP_PASS, status=0xFFFFFFFF,
+                                               version=0))
+        assert not ok and "boot_info" in why[0] and "hand-off" in why[0], name
+        ok, why = rt.verdict(cases[name], diag(app=rt.APP_PASS, version=0))
+        assert not ok and "version 0" in why[0]
+        ok, why = rt.verdict(cases[name], diag(app=rt.APP_PASS, status=1))
+        assert not ok and "status 0x00000001" in why[0]
+    # stock-bl: the bootloader owns boot_info; the stub leaves it alone
+    assert rt.PROFILES["stock-bl"].arm_boot_info == (0, None)
+    ok, why = rt.verdict(cases["regions-stock-bl"],
+                         diag(app=rt.APP_PASS, status=0x1234, version=9))
+    assert ok and not why
+
+
+def test_verdict_negative_control():
+    """nomaint-ram-no-bl passes iff the app did NOT pass."""
+    nm = next(c for c in rt.all_cases() if c.name == "nomaint-ram-no-bl")
+    ok, why = rt.verdict(nm, diag())
+    assert ok and "as expected" in why[0] and "not written" in why[0]
+    ok, why = rt.verdict(nm, diag(app=rt.APP_FAIL_BASE | 12))
+    assert ok and "check 12 failed" in why[0]
+    ok, why = rt.verdict(nm, diag(app=rt.APP_PASS))
+    assert not ok and "PASSED" in why[0]
+    # boot_info is not looked at in the control
+    ok, _ = rt.verdict(nm, diag(status=0xFFFFFFFF, version=0))
+    assert ok
+
+
 def test_diag_lines_cycles_in_ms():
     lines = diag(app=rt.APP_PASS, cycles=640_000).lines()
     assert "cycles 640,000 (10.000 ms at 64 MHz)" in lines
@@ -244,37 +389,93 @@ def no_subprocess(monkeypatch):
     monkeypatch.setattr(rt.time, "sleep", boom)
 
 
-def test_dry_run_commands(monkeypatch, no_subprocess, capsys):
+def test_dry_run_commands(monkeypatch, tmp_path, no_subprocess, capsys):
     monkeypatch.setenv("DAISYPACK_BOOTLOADER_HEX", "stockboot.hex")
     monkeypatch.delenv("CUBEPROG_CLI", raising=False)
+    monkeypatch.setattr(rt, "ROOT", tmp_path)       # no packed images yet
     r = rt.Runner(dry=True)
     bl = rt.bootloader_hex(True)
+    n = len(rt.all_cases())
+    nbl = sum(c.profile == "no-bl" for c in rt.all_cases())
+    nst = n - nbl
+    assert (n, nbl, nst) == (18, 10, 8)
     res = [rt.run_case(c, r, bl, False) for c in rt.all_cases()]
-    assert [x.status for x in res] == ["DRY"] * 10
+    assert [x.status for x in res] == ["DRY"] * n
     cli = [ln for ln in r.log if "STM32_Programmer_CLI" in ln]
     writes = [ln for ln in cli if " -w " in ln]
     # one internal-flash write per no-bl case, then the bootloader once,
     # then one QSPI write (with the external loader) per stock-bl case
-    assert len(writes) == 5 + 1 + 5
+    assert len(writes) == nbl + 1 + nst
     assert sum("stockboot.hex" in ln for ln in writes) == 1
     assert sum("-el" in ln and "IS25LP064A_DaisySeed3.stldr" in ln
-               for ln in writes) == 5
+               for ln in writes) == nst
     assert all("mode=UR" in ln for ln in writes)
     assert all("mode=HOTPLUG" in ln for ln in cli if " -w " not in ln)
     first_qspi = next(i for i, ln in enumerate(writes) if "-el" in ln)
     assert "stockboot.hex" in writes[first_qspi - 1]
-    # every case clears the diag words (clocks enabled first) and resets
+    # every case enables the clocks, poisons, clears the diag words, arms
+    # boot_info and resets, in one invocation
     arm = [ln for ln in cli if "-hardRst" in ln]
-    assert len(arm) == 10
+    assert len(arm) == n
     for ln in arm:
-        assert ln.index("0x580244E0") < ln.index("0x38800FF0")
+        assert ln.index("0x580244DC") < ln.index("0x580244E0") < ln.index("0xDEADBEEF") \
+            < ln.index("0x38800FF0")
         assert "0x58024800" in ln and "0x38800FF8 0x00000000" in ln
+        assert "<RCC_AHB2ENR|0xE0000000>" in ln      # D2 SRAM1..3 clocks
+        assert "<each row's first, last (and middle) word>" in ln
+    # boot_info: no-bl armed with the opposite of what its stub writes;
+    # stock-bl status 0, version left alone
+    for c, ln in zip(rt.all_cases(), arm):
+        if c.profile == "no-bl":
+            assert "-w32 0x38800000 0xFFFFFFFF" in ln and "-w32 0x38800008 0x00000000" in ln
+        else:
+            assert "-w32 0x38800000 0x00000000" in ln and "0x38800008" not in ln
     packs = [ln for ln in r.log if " pack " in ln]
-    assert len(packs) == 10 and all("--stub build/stubs/daisy-seed/" in ln
-                                    for ln in packs)
+    assert len(packs) == n and all("--stub build/stubs/daisy-seed/" in ln
+                                   for ln in packs)
     assert sum("corrupt table_crc" in ln for ln in r.log) == 2
     assert [ln for ln in r.log if ln.startswith("# wait")] == \
-        ["# wait 1 s"] * 5 + ["# wait 4 s"] * 5
+        ["# wait 1 s"] * nbl + ["# wait 4 s"] * nst
+
+
+def test_dry_run_poison_commands(monkeypatch, tmp_path, no_subprocess):
+    """With the packed image there, the poison words are the real ones; the
+    D2 clock enable is only there when a row is in D2 SRAM."""
+    monkeypatch.setattr(rt, "ROOT", tmp_path)
+    rows = {"d2": [(0x30000001, 1001), (0x30046890, 6000), (0x0000A000, 24576)],
+            "axi": [(0x24000100, 0x40), (0x20008000, 1500)]}
+    cases = {c.name: c for c in rt.all_cases()}
+
+    def arm_line(which, name):
+        monkeypatch.setattr(rt, "ram_rows", lambda p: rows[which])
+        c = cases[name]
+        (tmp_path / c.packed).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / c.packed).write_bytes(b"")
+        r = rt.Runner(dry=True)
+        res = rt.run_case(c, r, rt.bootloader_hex(True), False)
+        assert res.status == "DRY"
+        reads = [ln for ln in r.log if "-r32" in ln and "0x580244E0" in ln]
+        return next(ln for ln in r.log if "-hardRst" in ln), reads[0]
+
+    ln, read = arm_line("d2", "regions-no-bl")
+    for a in (0x30000000, 0x300003E8, 0x30046890, 0x30047FFC, 0x0000A000,
+              0x0000D000, 0x0000FFFC):
+        assert f"-w32 0x{a:08X} 0xDEADBEEF" in ln, hex(a)
+    assert ln.count("0xDEADBEEF") == 2 + 3 + 3      # per row: first, last, (middle)
+    assert "<RCC_AHB2ENR|0xE0000000>" in ln and "0x580244DC" in read
+    assert "<each row" not in ln
+    ln, read = arm_line("axi", "ram-stock-bl")
+    assert "-w32 0x24000100 0xDEADBEEF" in ln and "-w32 0x200085D8 0xDEADBEEF" in ln
+    assert "0x580244DC" not in ln and "0x580244DC" not in read     # no D2 row
+
+
+def test_clock_rmw_mask(monkeypatch):
+    """RMW with a three-bit mask, from a register value that has bits set."""
+    r = rt.Runner()
+    assert r._rmw({rt.RCC_AHB2ENR: 0x00000020}, rt.RCC_AHB2ENR,
+                  rt.RCC_AHB2ENR_D2SRAM_ALL, "RCC_AHB2ENR") == \
+        ["-w32", "0x580244DC", "0xE0000020"]
+    assert rt.RCC_AHB2ENR == 0x580244DC and rt.RCC_AHB2ENR_D2SRAM_ALL == 0xE0000000
 
 
 def test_dry_run_cli(monkeypatch, no_subprocess, capsys):

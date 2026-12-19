@@ -260,8 +260,17 @@ relevant.
 
   The mixed image passed even uncleaned. Its code runs in place or from
   ITCM, which the L1 caches do not cover. Its AXI table is only read by the
-  CPU, through the same D-cache that holds it. The 10 standard hardware cases still
-  pass.
+  CPU, through the same D-cache that holds it. The standard hardware cases
+  still pass with the cache maintenance in place.
+
+  These are now regular `tests/target/run_target.py` cases, not only
+  `make experiments` results: `simlc-ram-<profile>` and
+  `simlc-mixed-<profile>` for both profiles, and for no-bl the negative
+  control `nomaint-ram-no-bl` (which must not pass) and `nomaint-mixed-no-bl`
+  (which passes). On no-bl, the runner also checks that `boot_info` reached
+  backup SRAM (version 3, status 0 after being armed with the opposite),
+  which shows that the hand-off clean got through. See
+  `tests/target/README.md`.
 - CRC-32 in software, or the H7's hardware CRC unit (the stub runs before
   any HAL init).
 - The largest image the stock bootloader's DFU and SD paths accept in QSPI.
