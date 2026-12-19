@@ -6,6 +6,7 @@ through an ST-LINK with STM32_Programmer_CLI, resets it, and reads the
 diagnostic words the stub and the app leave in backup SRAM.
 
     run_target.py [CASE|GLOB ...] [--list] [--build] [--dry-run] [--no-board]
+                  [--via-unpack]
     run_target.py flash-packed PACKED.elf --profile stock-bl|no-bl [--read-diag]
 
 Stdlib only. See tests/target/README.md.
@@ -454,8 +455,11 @@ def stub_args(case, linked):
     return ["--stub-library", STUB_LIBRARY] + extra + list(linked), STUB_LIBRARY
 
 
-def pack_case(case, r, linked=False):
-    """Pack (and for the failure path, corrupt); check with `info`; write hex."""
+def pack_case(case, r, linked=False, via_unpack=False):
+    """Pack (and for the failure path, corrupt); check with `info`; write hex.
+    via_unpack: pack, `daisypack unpack`, pack the unpacked ELF again, and
+    require the repack to be byte-identical to the first pack; the repack is
+    what is checked and flashed."""
     sargs, sfile = stub_args(case, linked)
     if not r.dry:
         missing = [p for p in (sfile, case.app, case.config) if not (ROOT / p).is_file()]
@@ -463,8 +467,19 @@ def pack_case(case, r, linked=False):
             raise RunnerError("missing " + ", ".join(missing) + " (run with --build)")
         (ROOT / OUT_DIR).mkdir(parents=True, exist_ok=True)
     py = [sys.executable, str(DAISYPACK)]
-    r.run(py + ["pack", case.app, "-c", case.config, "--profile-dir", PROFILE_DIR,
-                *sargs, "-o", case.packed], "pack")
+    common = ["-c", case.config, "--profile-dir", PROFILE_DIR, *sargs]
+    if via_unpack:
+        first = f"{OUT_DIR}/{case.name}-first.elf"
+        unpacked = f"{OUT_DIR}/{case.name}-unpacked.elf"
+        r.run(py + ["pack", case.app, *common, "-o", first], "pack")
+        r.run(py + ["unpack", first, "-o", unpacked], "unpack")
+        r.run(py + ["pack", unpacked, *common, "-o", case.packed], "repack")
+        r.note(f"require {case.packed} == {first}, byte for byte")
+        if not r.dry and (ROOT / first).read_bytes() != (ROOT / case.packed).read_bytes():
+            raise RunnerError(f"repack of the unpacked image differs from the "
+                              f"first pack ({case.packed} vs {first})")
+    else:
+        r.run(py + ["pack", case.app, *common, "-o", case.packed], "pack")
     if case.expect == "table_crc":
         r.note(f"corrupt table_crc of {case.packed}")
         if not r.dry:
@@ -483,13 +498,13 @@ def pack_case(case, r, linked=False):
         write_hex(ROOT / case.packed, ROOT / case.hexfile, PROFILES[case.profile].region)
 
 
-def run_case(case, r, bootloader, no_board, linked=False):
+def run_case(case, r, bootloader, no_board, linked=False, via_unpack=False):
     prof = PROFILES[case.profile]
     if (prof.target == "qspi" and bootloader is None and not no_board
             and r.flash_state != "bootloader"):
         return Result(case, "SKIP", ["DAISYPACK_BOOTLOADER_HEX is not set"])
     try:
-        pack_case(case, r, linked)
+        pack_case(case, r, linked, via_unpack)
         if no_board:
             return Result(case, "PACKED")
         r.prepare(prof, case.hexfile, bootloader)
@@ -549,6 +564,10 @@ def main_cases(argv):
                          "pruned decoders, as a plain pack; table: the "
                          "ld-equivalent table mode), or prebuilt: the "
                          "ld-built variant ELF")
+    ap.add_argument("--via-unpack", action="store_true",
+                    help="pack, `daisypack unpack`, and pack again; the repack "
+                         "must equal the first pack byte for byte, and is "
+                         "what is checked and flashed")
     a = ap.parse_args(argv)
     linked = {"prebuilt": False, "glue": [],
               "table": ["--stub-table", "--stub-all-decoders",
@@ -579,7 +598,7 @@ def main_cases(argv):
     results = []
     for c in cases:
         print(f"{c.name}")
-        res = run_case(c, r, bl, a.no_board, linked)
+        res = run_case(c, r, bl, a.no_board, linked, a.via_unpack)
         results.append(res)
         print(f"  {res.status:6} {c.name}")
         for ln in res.lines:

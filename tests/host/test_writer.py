@@ -170,6 +170,9 @@ def test_structure(tmp_path, app):
     assert entry == (lay.stub_start + lay.stub.entry_off) | 1
     assert names[:len(inames)] == inames     # order and indices kept
     added = names[len(inames):]
+    # the provenance record (not loaded) always comes last
+    assert added[-1] == ".daisypack.src" and shs[-1][2] == 0
+    added = added[:-1]
     assert added[-1] == ".daisypack"
     if app == "ram":
         assert added == [".daisypack.vector", ".daisypack"]

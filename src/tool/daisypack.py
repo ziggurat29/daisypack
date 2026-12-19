@@ -6,13 +6,20 @@ load address (LMA) against a target profile's memory map, chooses a storage
 method for the sections that load into RAM, lays out the output (entry vector,
 app XIP content, stub, header, segment table, payloads) and checks it.
 
-Done: ELF reading, LMA derivation, profile/app config, compression (stored,
-LZ4, deflate), layout, checks, stub contract checks and rebasing,
-.daisypack.info, the layout report (--dry-run / --map), row/image/table
-CRCs, writing the output ELF (0xFF gap fill as real bytes), and `info`
-(stub self-description; packed-image checks). Not yet: nothing planned.
+Commands:
+  pack           the above. The stub is linked here from a component library
+                 (.a), or a prebuilt stub ELF is given with --stub. An image
+                 with nothing to load is written unchanged, with no stub; an
+                 image that is already packed is refused.
+  unpack         rebuild the input ELF from a packed image, exactly when the
+                 image carries its .daisypack.src provenance record (a repack
+                 then gives the same image), else best effort.
+  info           describe a stub, or check a packed image.
+  check-library  statically check a stub component library.
 
-Stdlib only. See docs/self-loading-image.md (sections 3-5) for the design.
+Stdlib only. See docs/self-loading-image.md for the design (sections 3-5
+for the format and layout, 13 for stub components and the linker, 13.7a
+for provenance and unpack) and docs/user-guide.md for use.
 """
 
 import argparse
@@ -2475,6 +2482,7 @@ class Layout:
     scratch: "Scratch" = None
     xip_secs: list = field(default_factory=list)  # Section, stored in place
     packed: "Packed" = None    # assembled image (None while the stub is not built)
+    vectors_symbol: str = ""   # the app vectors symbol plan() resolved
 
     @property
     def image_size(self):
@@ -2968,7 +2976,7 @@ def plan(elf, config, stub):
                  app_vectors, app_reset, [tuple(r) for r in runs], stub,
                  stub_start, stub_end, header_addr, table_addr, rows, image_end,
                  config.reserves, host, warnings, startup, scratch,
-                 sorted(xip, key=lambda s: s.lma))
+                 sorted(xip, key=lambda s: s.lma), vectors_symbol=vsym)
     # Assemble now (dry run too): CRCs and fill go in the report, and a dry
     # run must fail exactly where a real one would.
     lay.packed = assemble(elf, lay)
@@ -3135,10 +3143,90 @@ def _segments(pk):
     return segs
 
 
+SRC_SECTION = ".daisypack.src"
+SRC_VERSION = 1
+FILE_PHASE = 0x10000     # the loadable area's file offset is kept modulo this
+# Record values are printable ASCII with no space, '%', '=' or ',': any other
+# byte (of a section or symbol name, which ELF allows to be any bytes but NUL)
+# is written %XX, upper-case hex. esc/unesc round-trip every byte string.
+_ESC_KEEP = frozenset(range(0x21, 0x7F)) - frozenset(b"%=,")
+_HEX = "0123456789ABCDEFabcdef"
+
+
+def esc(b):
+    return "".join(chr(c) if c in _ESC_KEEP else f"%{c:02X}" for c in bytes(b))
+
+
+def unesc(s):
+    out = bytearray()
+    i = 0
+    while i < len(s):
+        c = s[i]
+        if c == "%":
+            h = s[i + 1:i + 3]
+            if len(h) != 2 or not all(ch in _HEX for ch in h):
+                raise DaisypackError(f"bad escape in {s!r} at {i}")
+            out.append(int(h, 16))
+            i += 3
+        elif ord(c) in _ESC_KEEP:
+            out.append(ord(c))
+            i += 1
+        else:
+            raise DaisypackError(f"unescaped character {c!r} in {s!r}")
+    return bytes(out)
+
+
+def _name_bytes(shstr, off):
+    end = shstr.find(b"\0", off)
+    return bytes(shstr[off:end if end >= 0 else len(shstr)])
+
+
+def _src_record(elf, lay, raw, rawph, shstr, e_shstrndx):
+    """The key=value text of .daisypack.src: what unpack needs to rebuild an
+    input that packs to the same bytes, and nothing the packer does not read.
+    `raw` and `rawph` are the input's section and program headers, unmodified;
+    `shstr` its section name table."""
+    secs = loadable_sections(elf)
+    offs = [s.offset for s in secs] + [ph[1] for ph in rawph if ph[4]]
+    base = min(offs) if offs else 0
+    lines = [f"src_version={SRC_VERSION}",
+             f"entry=0x{elf.entry:X}",
+             f"shnum={len(raw)}",
+             f"shstrtab_size={raw[e_shstrndx][5]}",
+             f"file_phase=0x{base % FILE_PHASE:X}",
+             f"vectors={esc(lay.vectors_symbol.encode())} "
+             f"value=0x{lay.app_vectors:X}"]
+    if lay.vector_kind == "patched":
+        lines.append(f"vector_patch=0x{lay.vector_addr + 4:X} "
+                     f"orig=0x{lay.app_reset:X}")
+    for k, (t, off, va, pa, fsz, msz, fl, al) in enumerate(rawph):
+        lines.append(f"phdr={k} type=0x{t:X} off=0x{off - base if fsz else 0:X} "
+                     f"vaddr=0x{va:X} paddr=0x{pa:X} filesz=0x{fsz:X} "
+                     f"memsz=0x{msz:X} flags=0x{fl:X} align=0x{al:X}")
+    src = {s.index: "xip" for s in lay.xip_secs}
+    for k, r in enumerate(lay.rows):
+        if r.method != "xip":
+            for i in r.indices:
+                src[i] = f"row.{k}"
+    for s in sorted(secs + nobits_sections(elf), key=lambda s: s.index):
+        r = raw[s.index]
+        ln = (f"section={s.index} name={esc(_name_bytes(shstr, r[0]))} "
+              f"type=0x{r[1]:X} flags=0x{r[2]:X} vma=0x{r[3]:X} size=0x{r[5]:X} "
+              f"align=0x{r[8]:X}")
+        if r[1] == SHT_NOBITS:
+            ln += f" from={src.get(s.index, 'app')}"
+        else:
+            ln += f" lma=0x{s.lma:X} off=0x{s.offset - base:X} from={src[s.index]}"
+        lines.append(ln)
+    return "\n".join(lines) + "\n"
+
+
 def build_output(elf, lay):
     """The output ELF's bytes: a fresh header, program headers and file
     layout. Input sections keep their order and indices; .daisypack (and the
-    vector and fill sections, if any) are appended."""
+    vector and fill sections, if any) are appended, then the non-loaded
+    .daisypack.stub (a linked stub's record) and .daisypack.src (provenance,
+    for unpack)."""
     pk = lay.packed
     d = elf.data
     (e_type, e_machine, e_version, _entry, e_phoff, e_shoff, e_flags, _ehsize,
@@ -3151,6 +3239,9 @@ def build_output(elf, lay):
     rawph = [struct.unpack_from("<8I", d, e_phoff + i * e_phentsize)
              for i in range(e_phnum)]
     rs = pk.base
+    provenance = _src_record(elf, lay, raw, rawph,
+                             elf.section_bytes(elf.sections[e_shstrndx]),
+                             e_shstrndx).encode("ascii")
 
     # New sections, in address order; .daisypack last.
     shstr = bytearray(elf.section_bytes(elf.sections[e_shstrndx]))
@@ -3182,6 +3273,7 @@ def build_output(elf, lay):
     record = (lay.stub.linked.record.encode()
               if lay.stub.linked is not None else None)
     rec_name = add_name(STUB_RECORD_SECTION) if record is not None else 0
+    src_name = add_name(SRC_SECTION)
 
     # RAM-LMA sections now carried as payloads: NOBITS, same addr/size/flags.
     to_nobits = {i for r in lay.rows if r.method in COMPRESSORS for i in r.indices}
@@ -3245,6 +3337,9 @@ def build_output(elf, lay):
         extra.append([rec_name, SHT_PROGBITS, 0, 0, pos, len(record), 0, 0, 1, 0])
         out += record
         pos = len(out)
+    extra.append([src_name, SHT_PROGBITS, 0, 0, pos, len(provenance), 0, 0, 1, 0])
+    out += provenance
+    pos = len(out)
     shoff = align(pos, 4)
     out += bytes(shoff - len(out))
     for r in raw + [r for r, _ in new] + extra:
@@ -3495,6 +3590,7 @@ def cmd_pack(args):
     if args.stub and args.stub_library:
         raise DaisypackError("--stub and --stub-library are exclusive")
     elf = read_elf(args.input)
+    refuse_packed(elf, args.input)
     if not _plan_rows(elf, config)[4]:
         # Nothing for a stub to do: attach none, patch nothing, and write the
         # app as it is (every check that applies to the app still ran).
@@ -3789,8 +3885,25 @@ def cmd_info(args):
                              f"to load is written unchanged, with no stub")
     text, ok = format_packed_info(pi)
     sys.stdout.write(text)
+    sys.stdout.write(format_unpackable(elf, ok))
     sys.stdout.write(format_stub_record(elf))
     return 0 if ok else 1
+
+
+def format_unpackable(elf, ok):
+    """The `unpack` line of info: exact (provenance usable), best effort, or
+    not at all (the checks failed)."""
+    if not ok:
+        return "unpack     no: the checks above failed\n"
+    try:
+        up = unpack_image(elf)
+    except DaisypackError as e:
+        return f"unpack     no: {e}\n"
+    if up.exact:
+        return (f"unpack     exact ({SRC_SECTION} present): `daisypack unpack` "
+                f"rebuilds the input, and a repack gives this image\n")
+    return (f"unpack     best effort only ({up.warnings[0]}); a repack may "
+            f"differ\n")
 
 
 def stub_record(elf):
@@ -3809,6 +3922,443 @@ def format_stub_record(elf):
     out = [f"stub record ({STUB_RECORD_SECTION}):"]
     out += [f"  {ln}" for ln in text.splitlines() if ln]
     return "\n".join(out) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Already packed? (pack refuses such an input)
+
+PACKED_SECTIONS = (MAIN_SECTION, SRC_SECTION, VECTOR_SECTION, STUB_RECORD_SECTION)
+
+
+@dataclass
+class PackedMark:
+    stub_addr: int       # None if only a section says so
+    stub_id: str         # "" if unknown
+    why: list            # the signals found
+
+
+def _valid_head(mem, entry):
+    """The stub head's address if `entry` (a Thumb address) is a stub head
+    whose header pointer leads to a valid SLI header (magic, version, sizes,
+    a table CRC that checks); else None. Never raises."""
+    try:
+        head = entry & ~1
+        if not entry & 1 or not mem.covered(head, 12):
+            return None
+        bn, _res, magic, hptr = struct.unpack("<HH4sI", mem.read(head, 12, "head"))
+        if bn >> 11 != 0x1C or magic != b"DPAK" or not mem.covered(hptr, HEADER_SIZE):
+            return None
+        h = dict(zip(_HDR_KEYS, struct.unpack(HEADER_FMT,
+                                              mem.read(hptr, HEADER_SIZE, "hdr"))))
+        if (h["magic"] != MAGIC or h["version"] != FORMAT_VERSION
+                or h["header_size"] < HEADER_SIZE or h["seg_size"] < ROW_SIZE):
+            return None
+        n = h["seg_count"] * h["seg_size"]
+        if not mem.covered(hptr, h["header_size"] + n):
+            return None
+        hz = bytearray(mem.read(hptr, h["header_size"], "hdr"))
+        hz[32:36] = bytes(4)
+        table = mem.read(hptr + h["header_size"], n, "table")
+        if zlib.crc32(table, zlib.crc32(bytes(hz))) != h["table_crc"]:
+            return None
+        return head
+    except (DaisypackError, struct.error):
+        return None
+
+
+def is_packed(elf):
+    """A PackedMark if `elf` is a daisypack output, else None. Signals: a
+    section only the packer writes (.daisypack, .daisypack.src,
+    .daisypack.vector; .daisypack.stub unless the file is a stub ELF, which
+    has .daisypack.info), or, for a stripped image, e_entry or the reset word
+    of the vector at the lowest PT_LOAD reaching a stub head (B.N, reserved
+    u16, 'DPAK', header pointer) whose header is a valid SLI header with a
+    table CRC that checks. An ordinary app has none of these. An app packed
+    with nothing to load is the input unchanged, and is not packed."""
+    names = {s.name for s in elf.sections}
+    why = [f"section {n}" for n in PACKED_SECTIONS if n in names
+           and not (n == STUB_RECORD_SECTION and ".daisypack.info" in names)]
+    head = None
+    try:
+        mem = _Mem(elf)
+    except DaisypackError:
+        mem = None
+    if mem is not None:
+        cands = [elf.entry]
+        if mem.covered(mem.base, 8):
+            cands.append(struct.unpack("<I", mem.read(mem.base + 4, 4, "v"))[0])
+        for c in cands:
+            head = _valid_head(mem, c)
+            if head is not None:
+                why.append(f"stub head at {hexa(head)} with a valid SLI header")
+                break
+    if not why:
+        return None
+    if head is None:
+        sec = next((s for s in elf.sections if s.name == MAIN_SECTION), None)
+        head = sec.addr if sec is not None else None
+    sid = ""
+    for ln in (stub_record(elf) or "").splitlines():
+        if ln.startswith("id="):
+            sid = ln[3:]
+    return PackedMark(head, sid, why)
+
+
+def refuse_packed(elf, path):
+    pm = is_packed(elf)
+    if pm is None:
+        return
+    at = f"stub at {hexa(pm.stub_addr)}" if pm.stub_addr is not None else "stub"
+    sid = f", '{pm.stub_id}'" if pm.stub_id else ""
+    raise DaisypackError(f"{path} is already daisypacked ({at}{sid}; found: "
+                         f"{'; '.join(pm.why)}); pack the original ELF, or "
+                         f"`daisypack unpack` it first")
+
+
+# ---------------------------------------------------------------------------
+# Provenance record (.daisypack.src) and unpack
+
+@dataclass
+class SrcRecord:
+    version: int
+    entry: int
+    shnum: int
+    shstrtab_size: int
+    file_phase: int
+    vectors: bytes
+    vectors_value: int
+    patch: tuple         # (address, original word) or None
+    phdrs: list          # [type, off, vaddr, paddr, filesz, memsz, flags, align]
+    sections: dict       # index -> dict of the record's fields
+
+
+def _src_fields(line, lineno):
+    out = {}
+    for tok in line.split(" "):
+        k, eq, v = tok.partition("=")
+        if not eq or not k:
+            raise DaisypackError(f"{SRC_SECTION} line {lineno}: bad field {tok!r}")
+        out[k] = v
+    return out
+
+
+def read_src_record(elf):
+    """The parsed .daisypack.src record, or None if the image has none."""
+    sec = next((s for s in elf.sections if s.name == SRC_SECTION), None)
+    if sec is None:
+        return None
+    try:
+        text = bytes(elf.section_bytes(sec)).decode("ascii")
+    except UnicodeDecodeError:
+        raise DaisypackError(f"{SRC_SECTION}: not ASCII text") from None
+    scal, phdrs, secs = {}, [], {}
+    vec = patch = None
+    try:
+        for n, line in enumerate(text.splitlines(), 1):
+            if not line:
+                continue
+            f = _src_fields(line, n)
+            key = line.split("=", 1)[0]
+            if key == "phdr":
+                phdrs.append([int(f[k], 0) for k in
+                              ("type", "off", "vaddr", "paddr", "filesz", "memsz",
+                               "flags", "align")])
+            elif key == "section":
+                d = {k: (unesc(v) if k == "name" else v if k == "from"
+                         else int(v, 0)) for k, v in f.items()}
+                secs[d["section"]] = d
+            elif key == "vectors":
+                vec = (unesc(f["vectors"]), int(f["value"], 0))
+            elif key == "vector_patch":
+                patch = (int(f["vector_patch"], 0), int(f["orig"], 0))
+            else:
+                scal[key] = int(f[key], 0)
+        if scal.get("src_version") != SRC_VERSION:
+            raise DaisypackError(f"{SRC_SECTION}: src_version "
+                                 f"{scal.get('src_version')}, this daisypack "
+                                 f"reads {SRC_VERSION}")
+        return SrcRecord(scal["src_version"], scal["entry"], scal["shnum"],
+                         scal["shstrtab_size"], scal["file_phase"], vec[0], vec[1],
+                         patch, phdrs, secs)
+    except (KeyError, ValueError, TypeError) as e:
+        raise DaisypackError(f"{SRC_SECTION}: malformed record ({e})") from None
+
+
+@dataclass
+class Unpacked:
+    data: bytes          # the rebuilt ELF
+    exact: bool
+    lines: list          # report lines
+    warnings: list
+
+
+def _check_failures(pi):
+    bad = [f"row {k} ({hexa(r.lma)}): {r.note}" for k, r in enumerate(pi.rows)
+           if not r.ok]
+    if not pi.table_ok:
+        bad.append(f"table_crc expected 0x{pi.hdr['table_crc']:08X}, got "
+                   f"0x{pi.table_crc_got:08X}")
+    if not pi.image_ok:
+        bad.append(pi.image_note or f"image_crc expected 0x{pi.hdr['image_crc']:08X}"
+                   f", got 0x{pi.image_crc_got:08X}")
+    return bad
+
+
+def _raw_tables(d):
+    (e_type, e_machine, e_version, _e, e_phoff, e_shoff, e_flags, _eh, e_phentsize,
+     e_phnum, e_shentsize, e_shnum, e_shstrndx) = struct.unpack_from(
+        "<HHIIIIIHHHHHH", d, 16)
+    raw = [list(struct.unpack_from("<10I", d, e_shoff + i * e_shentsize))
+           for i in range(e_shnum)]
+    return (e_type, e_machine, e_version, e_flags, e_shstrndx), raw
+
+
+def _ehdr(d, ident, entry, phnum, shoff, shnum, shstrndx):
+    e_type, e_machine, e_version, e_flags, _x = ident
+    return d[:16] + struct.pack("<HHIIIIIHHHHHH", e_type, e_machine, e_version,
+                                entry, 52, shoff, e_flags, 52, 32, phnum, 40,
+                                shnum, shstrndx)
+
+
+def _unpack_exact(elf, pi, img, rowdata, rec):
+    """Rebuild the input from the record: the packed ELF's first `shnum`
+    sections are the input's (indices kept), with their types, contents and
+    the program headers restored. None if the section table no longer
+    matches the record (stripped or edited after packing)."""
+    d = elf.data
+    ident, raw = _raw_tables(d)
+    shstrndx = ident[4]
+    if rec.shnum > len(raw) or not 0 < shstrndx < rec.shnum:
+        return None
+    shstr = d[raw[shstrndx][4]:raw[shstrndx][4] + raw[shstrndx][5]]
+    raw = [list(r) for r in raw[:rec.shnum]]
+    base = pi.base
+    content = {}
+    for i, s in rec.sections.items():
+        if i >= rec.shnum or _name_bytes(shstr, raw[i][0]) != s["name"]:
+            return None
+        r = raw[i]
+        if (r[2], r[3], r[5]) != (s["flags"], s["vma"], s["size"]):
+            return None
+        r[1], r[8] = s["type"], s["align"]
+        if "lma" not in s:
+            continue
+        lo, n, src = s["lma"], s["size"], s["from"]
+        if src == "xip":
+            if not (base <= lo and lo + n <= base + len(img)):
+                raise DaisypackError(f"section {i}: XIP {hexa(lo)} is outside the "
+                                     f"image's in-place part")
+            content[i] = bytes(img[lo - base:lo - base + n])
+        else:
+            k = int(src.split(".", 1)[1])
+            if k >= len(rowdata) or rowdata[k][1] is None:
+                raise DaisypackError(f"section {i}: row {k} has no payload")
+            rl, data = rowdata[k]
+            if not (rl <= lo and lo + n <= rl + len(data)):
+                raise DaisypackError(f"section {i}: {hexa(lo)} is outside row {k}")
+            content[i] = data[lo - rl:lo - rl + n]
+    hdr_end = 52 + 32 * len(rec.phdrs)
+    a0 = rec.file_phase
+    while a0 < hdr_end:
+        a0 += FILE_PHASE
+    area = max([rec.sections[i]["off"] + len(c) for i, c in content.items()] +
+               [p[1] + p[4] for p in rec.phdrs if p[4]] + [0])
+    out = bytearray(a0 + area)
+    for i, c in content.items():
+        o = a0 + rec.sections[i]["off"]
+        out[o:o + len(c)] = c
+        raw[i][4] = o
+    for i in range(1, rec.shnum):
+        if i in content:
+            continue
+        r = raw[i]
+        if i == shstrndx:
+            data = shstr[:rec.shstrtab_size]
+            r[5] = rec.shstrtab_size
+        elif r[1] in (SHT_NOBITS, SHT_NULL) or i in rec.sections:
+            r[4] = len(out)
+            continue
+        else:
+            data = d[r[4]:r[4] + r[5]]
+        pos = align(len(out), max(r[8], 1))
+        out += bytes(pos - len(out))
+        r[4] = pos
+        out += data
+    shoff = align(len(out), 4)
+    out += bytes(shoff - len(out))
+    for r in raw:
+        out += struct.pack("<10I", *r)
+    ph = b"".join(struct.pack("<8I", t, a0 + o if fsz else 0, va, pa, fsz, msz, fl, al)
+                  for t, o, va, pa, fsz, msz, fl, al in rec.phdrs)
+    out[0:hdr_end] = _ehdr(d, ident, rec.entry, len(rec.phdrs), shoff, rec.shnum,
+                           shstrndx) + ph
+    lines = []
+    for i in sorted(rec.sections):
+        s = rec.sections[i]
+        nm = esc(s["name"])
+        if "lma" in s:
+            lines.append(f"section    {nm}  vma {hexa(s['vma'])}  lma {hexa(s['lma'])}"
+                         f"  {num(s['size'])} B  from {s['from']}")
+        else:
+            lines.append(f"section    {nm}  vma {hexa(s['vma'])}  {num(s['size'])} B"
+                         f"  nobits" + (f" (zero-filled by {s['from']})"
+                                        if s["from"] != "app" else ""))
+    return bytes(out), lines
+
+
+def _unpack_best_effort(elf, pi, img, rowdata, why):
+    """Rebuild an app from the SLI header and rows alone: one section per XIP
+    span and per row, generic names, VMA = LMA, and one symbol."""
+    warns = [why,
+             "best effort: section names, flags, VMA != LMA placements, NOBITS "
+             "sections the stub did not zero-fill, the program headers and the "
+             "symbols (but one) are not recorded, so a repack may differ; a "
+             "config that names sections will not match"]
+    base, h = pi.base, pi.hdr
+    patched = h["app_vectors"] == base
+    lo = base if patched else base + 8
+    hi = pi.stub_start
+    holes = [(s.addr, s.addr + s.size) for s in elf.sections
+             if s.name.startswith(FILL_SECTION + ".") or s.name == VECTOR_SECTION]
+    if not holes and hi > lo:
+        warns.append("no section table: the in-place part keeps its 0xFF fill")
+    spans, pos = [], lo
+    for a, b in sorted(holes) + [(hi, hi)]:
+        a, b = max(a, lo), min(b, hi)
+        if a > pos:
+            spans.append((pos, a))
+        pos = max(pos, b)
+    secs = []    # (name, type, flags, addr, data, nobits size)
+    for k, (a, b) in enumerate(spans):
+        secs.append((f".xip.{k}", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, a,
+                     bytes(img[a - base:b - base]), 0))
+    for k, (rc, (rl, data)) in enumerate(zip(pi.rows, rowdata)):
+        if rc.method == METHOD_ZERO:
+            secs.append((f".zero.{k}", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, rc.lma,
+                         None, rc.size))
+        elif data is not None:
+            secs.append((f".row.{k}", SHT_PROGBITS,
+                         SHF_ALLOC | SHF_WRITE | SHF_EXECINSTR, rc.lma, data, 0))
+    secs.sort(key=lambda s: s[3])
+    av = h["app_vectors"]
+    cands = sorted(n for n, v in elf.symbols.items() if v == av and n)
+    vname = "g_pfnVectors" if "g_pfnVectors" in cands or not cands else cands[0]
+    if not cands:
+        warns.append(f"no symbol for the app vectors at {hexa(av)}: named "
+                     f"'{vname}' (a guess; [app] vectors must match it)")
+    warns.append(f"e_entry is not recorded: set to the app's reset handler "
+                 f"{hexa(h['app_reset'])}")
+    vidx = next((i + 1 for i, s in enumerate(secs) if s[4] is not None
+                 and s[3] <= av < s[3] + len(s[4])), 0)
+    shstr = bytearray(b"\0")
+    names = []
+    for s in secs:
+        names.append(len(shstr))
+        shstr += s[0].encode() + b"\0"
+    n_sym, n_str, n_shs = (len(shstr), len(shstr) + 8, len(shstr) + 16)
+    shstr += b".symtab\0.strtab\0.shstrtab\0"
+    strtab = b"\0" + vname.encode() + b"\0"
+    symtab = bytes(16) + struct.pack("<IIIBBH", 1, av, 0, 0x11, 0, vidx)
+    loads = [s for s in secs if s[4] is not None]
+    hdr_end = 52 + 32 * len(loads)
+    out = bytearray(align(hdr_end, 16))
+    raw = [[0] * 10]
+    phs = []
+    for nm, (name, t, fl, addr, data, nbs) in zip(names, secs):
+        if data is None:
+            raw.append([nm, t, fl, addr, len(out), nbs, 0, 0, 4, 0])
+            continue
+        pos = align(len(out), 16) + addr % 16
+        out += bytes(pos - len(out))
+        raw.append([nm, t, fl, addr, pos, len(data), 0, 0, 4, 0])
+        phs.append(struct.pack("<8I", PT_LOAD, pos, addr, addr, len(data), len(data),
+                               PF_R | PF_X | (PF_W if fl & SHF_WRITE else 0), 16))
+        out += data
+    nsec = len(raw)
+    for nm, t, data, link, info, al, es in (
+            (n_sym, SHT_SYMTAB, symtab, nsec + 1, 1, 4, 16),
+            (n_str, 3, strtab, 0, 0, 1, 0),
+            (n_shs, 3, bytes(shstr), 0, 0, 1, 0)):
+        pos = align(len(out), al)
+        out += bytes(pos - len(out))
+        raw.append([nm, t, 0, 0, pos, len(data), link, info, al, es])
+        out += data
+    shoff = align(len(out), 4)
+    out += bytes(shoff - len(out))
+    for r in raw:
+        out += struct.pack("<10I", *r)
+    ident = _raw_tables(elf.data)[0]
+    out[0:hdr_end] = _ehdr(elf.data, ident, h["app_reset"], len(phs), shoff,
+                           len(raw), len(raw) - 1) + b"".join(phs)
+    lines = []
+    for name, t, _fl, addr, data, nbs in secs:
+        size = nbs if data is None else len(data)
+        lines.append(f"section    {name}  vma {hexa(addr)}  {num(size)} B"
+                     + ("  nobits (zero-filled by the stub)" if data is None else ""))
+    lines.append(f"symbol     {vname} = {hexa(av)}")
+    return bytes(out), lines, warns
+
+
+def unpack_image(elf):
+    """The app ELF a packed image was made from: exactly (from .daisypack.src),
+    or best effort. Every CRC is checked first."""
+    pi = inspect_packed(elf)
+    if pi is None or is_packed(elf) is None:
+        raise DaisypackError(f"{elf.path}: not a daisypacked image (an app packed "
+                             f"with nothing to load is already the app)")
+    bad = _check_failures(pi)
+    if bad:
+        raise DaisypackError(f"{elf.path}: the packed image fails its checks, so "
+                             f"it cannot be unpacked faithfully: " + "; ".join(bad))
+    base = pi.base
+    mem = _Mem(elf)
+    img = bytearray(mem.read(base, pi.stub_start - base, "in-place part"))
+    rowdata = []
+    for rc in pi.rows:
+        if rc.method in DECOMPRESSORS and rc.method != METHOD_ZERO:
+            rowdata.append((rc.lma, unpack_row(rc.method, mem.read(
+                rc.src, rc.src_size, "payload"), rc.size)))
+        else:
+            rowdata.append((rc.lma, None))
+    if pi.hdr["app_vectors"] == base:      # patched: restore the reset word
+        struct.pack_into("<I", img, 4, pi.hdr["app_reset"])
+    rec = read_src_record(elf)
+    if rec is not None:
+        if rec.patch is not None and (rec.patch[0] != base + 4
+                                      or rec.patch[1] != pi.hdr["app_reset"]):
+            raise DaisypackError(f"{SRC_SECTION}: vector_patch disagrees with the "
+                                 f"SLI header")
+        got = _unpack_exact(elf, pi, img, rowdata, rec)
+        if got is not None:
+            data, lines = got
+            chk = parse_elf(data, "unpacked")
+            if chk.symbols.get(rec.vectors.decode("utf-8", "replace")) != \
+                    rec.vectors_value:
+                raise DaisypackError(f"unpacked image lacks the vectors symbol "
+                                     f"{esc(rec.vectors)} = {hexa(rec.vectors_value)}")
+            head = [f"unpack     exact, from {SRC_SECTION} (src_version "
+                    f"{rec.version}); entry {hexa(rec.entry)}; vectors "
+                    f"{esc(rec.vectors)} = {hexa(rec.vectors_value)}"]
+            if rec.patch:
+                head.append(f"vector     reset word at {hexa(rec.patch[0])} restored "
+                            f"to {hexa(rec.patch[1])}")
+            return Unpacked(data, True, head + lines, [])
+        why = (f"{SRC_SECTION} is present but the section table no longer matches "
+               f"it (stripped or edited after packing)")
+    else:
+        why = f"no {SRC_SECTION} record (an older output, or stripped)"
+    data, lines, warns = _unpack_best_effort(elf, pi, img, rowdata, why)
+    return Unpacked(data, False, ["unpack     best effort, from the SLI header "
+                                  "and rows"] + lines, warns)
+
+
+def cmd_unpack(args):
+    elf = read_elf(args.input)
+    up = unpack_image(elf)
+    out = list(up.lines) + [f"warning    {w}" for w in up.warnings]
+    sys.stdout.write("\n".join(out) + "\n")
+    write_output(args.output, up.data)
+    return 0
 
 
 def build_parser():
@@ -3853,6 +4403,11 @@ def build_parser():
     i = sub.add_parser("info", help="describe a stub or packed image")
     i.add_argument("file")
     i.set_defaults(func=cmd_info)
+    u = sub.add_parser("unpack", help="rebuild the app ELF a packed image was "
+                                      "made from")
+    u.add_argument("input", metavar="PACKED.elf")
+    u.add_argument("-o", "--output", required=True, metavar="APP.elf")
+    u.set_defaults(func=cmd_unpack)
     c = sub.add_parser("check-library",
                        help="statically check a stub component library")
     c.add_argument("library", metavar="LIB.a")

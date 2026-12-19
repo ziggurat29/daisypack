@@ -96,9 +96,38 @@ to use the tool.
   and enables the FPU. An app that relies on such hand-off side effects must
   not expect them when no stub is attached (the report names the profile's
   components as a reminder). `daisypack info` on the result says it is not a
-  daisypacked image. There is no option to force a stub.
+  daisypacked image.
+- **An already-packed input is refused.** `pack` (and `--dry-run`) stops
+  with `IN.elf is already daisypacked (stub at 0x..., 'id'; found: ...);
+  pack the original ELF, or `daisypack unpack` it first`. It knows by the
+  sections only the packer writes (`.daisypack`, `.daisypack.src`,
+  `.daisypack.vector`, `.daisypack.stub`), or, for a copy stripped of its
+  section table, by the vector leading to a stub head whose SLI header is
+  valid and whose table CRC checks. An app packed with nothing to load is the
+  app itself, so it is not refused.
+- **Provenance.** Every packed output carries a non-loaded section,
+  `.daisypack.src`, recording what `unpack` needs to rebuild the input
+  exactly: the input's loadable and NOBITS sections (index, name, type,
+  flags, VMA, LMA, size, alignment, file position, and which row or XIP span
+  each came from), the input's program headers, its entry point, the vectors
+  symbol and its value, and the original reset word the packer patched. It
+  costs no flash.
+- `daisypack unpack PACKED.elf -o APP.elf`: rebuild the app ELF a packed
+  image was made from. Every row CRC, the table CRC and the image CRC are
+  checked first; a mismatch is an error and nothing is written. With the
+  `.daisypack.src` record, the result has the input's sections, program
+  headers, entry and symbols, and packing it again with the same config and
+  stub gives the same packed image, byte for byte. So a packed image can be
+  repacked (another config, another stub) without the original ELF. Without
+  the record (an older output, or a stripped copy), unpack is best effort:
+  one section per XIP span and per row, with generic names (`.xip.0`,
+  `.row.1`, `.zero.2`), VMA = LMA, the vectors symbol only, and `e_entry` set
+  to the app's reset handler. It says what it could not restore, and warns
+  that a repack may differ (a config that names sections will not match).
 - `daisypack info`: what is in a stub, or in a packed image (and, if its
-  stub was linked from a library, the stub's record).
+  stub was linked from a library, the stub's record). For a packed image it
+  also says whether `unpack` is exact (provenance present) or best effort
+  only.
 - `daisypack check-library LIB.a`: check a component library for clashes
   (for stub authors; see `src/stubs/common/README.md`).
 - Wiring it into a make build.

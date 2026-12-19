@@ -23,7 +23,8 @@ def _strtab(names):
     offs = {}
     for n in names:
         offs[n] = len(blob)
-        blob += n.encode() + b"\0"
+        # surrogateescape: a test may spell a non-UTF-8 byte as "\udcXX"
+        blob += n.encode("utf-8", "surrogateescape") + b"\0"
     return blob, offs
 
 

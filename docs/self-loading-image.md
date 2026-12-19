@@ -330,7 +330,21 @@ Otherwise it is up to the app author to leave enough slack, and the dry run
 daisypack pack IN.elf -c app.toml -o OUT.elf      # file names from the build system
 daisypack pack IN.elf -c app.toml --dry-run       # layout only, nothing written
 daisypack info STUB.elf | OUT.elf                 # a stub's self-description, or a packed image's table
+daisypack unpack OUT.elf -o APP.elf               # the app ELF OUT.elf was packed from (13.7a)
 ```
+
+**Already-packed input [decided].** `pack` (and `--dry-run`) refuses an
+input that is already a daisypack output, naming the stub's address and, for
+a linked stub, its id, and pointing at `unpack`. It is detected by any of:
+a section only the packer writes (`.daisypack`, `.daisypack.src`,
+`.daisypack.vector`, or `.daisypack.stub` in a file without
+`.daisypack.info`, which would make it a stub), or, for a copy stripped of
+its section table, `e_entry` or the reset word at the lowest `PT_LOAD`
+leading to a stub head (B.N, reserved u16, `'DPAK'`, header pointer) whose
+header pointer reaches a valid SLI header: magic, version, sizes, and a
+`table_crc` that checks. An ordinary app has none of these; a CRC-checked
+header does not appear by chance. An app packed with nothing to load is the
+input unchanged and is not packed.
 
 **Layout report [decided].** `--dry-run` prints the layout as if packed,
 and `--map FILE` writes the same report on a real run. The dry run fails
@@ -400,9 +414,7 @@ note       an app that relies on the stub's hand-off side effects (profile compo
 A stub does more than load. The no-bootloader profile's stub also writes
 `boot_info` and enables the FPU at the hand-off, for example; with no stub,
 neither happens, and an app that relies on such a side effect must not expect
-it. `info` on the result says it is not a daisypacked image. A `--force`
-option to attach a stub regardless is deliberately not provided; it may be
-added if a need appears (for testing, say).
+it. `info` on the result says it is not a daisypacked image.
 
 **`info` [decided].** The kind of file is detected, not named. A stub (it
 has `.daisypack.info`) is checked by the same contract as at pack time, then
@@ -413,7 +425,8 @@ base, vector word 1 leads to the stub head, and the head to the header. It
 prints the vector, the header and one line per row, then checks `table_crc`,
 `image_crc` and every row (each decoded, its size and CRC compared). Exit
 status is 0 only if all are OK. If the stub was linked from a library, the
-`.daisypack.stub` record is printed after the checks (13.7). Any other file,
+`.daisypack.stub` record is printed after the checks (13.7), and an `unpack`
+line says whether the image unpacks exactly (13.7a) or best effort only. Any other file,
 including an app packed with nothing to load, is an error that says it is
 not a daisypacked image.
 
@@ -448,6 +461,11 @@ not a daisypacked image.
     tools that work from sections (`objcopy -O binary`, `size`) see the same
     bytes as those that work from segments. Pads inside `.daisypack` are
     part of it.
+
+  After those, two non-loaded sections (no `SHF_ALLOC`, no `PT_LOAD`):
+  `.daisypack.stub`, a linked stub's record (13.7), and, in every packed
+  output, `.daisypack.src`, the provenance record that `unpack` rebuilds the
+  input from (13.7a).
 - **Flashing.** Any ELF-aware flasher or debugger takes it unchanged, as
   does `objcopy -O ihex/binary`.
 - **RAM sections** are kept in the section table as `NOBITS` (same address,
@@ -1227,6 +1245,71 @@ off.
 - **Debug symbols.** The output ELF carries symbols for the assembled
   stub, so a debugger shows its functions by name. `--emit-stub FILE` also
   writes the assembled stub as its own ELF.
+
+### 13.7a Provenance and unpack **[decided; built]**
+
+Every packed output carries `.daisypack.src`, a non-loaded section (no
+flash) with what `daisypack unpack` needs to rebuild an ELF that packs to the
+same bytes with the same config and stub. That lets a packed image be
+repacked without the original ELF. It records what the packer reads from the
+input, and nothing else:
+
+- `src_version=1`; the record is versioned and a reader refuses other
+  versions.
+- `entry`: the input's `e_entry` (the packer writes the stub's).
+- `shnum`, `shstrtab_size`: the input's section count and name-table size.
+  The input's sections keep their indices in the output (4.4), so the first
+  `shnum` headers are the input's; the name table only grew at its end.
+- `file_phase`: the input's loadable file area's offset modulo 64 KiB, so the
+  rebuilt file places section bytes at the same offsets modulo 64 KiB (the
+  packer derives each section's LMA from its file offset within a `PT_LOAD`).
+- `vectors=NAME value=ADDR`: the vectors symbol plan() resolved, and its
+  value. The symbol table itself is carried over unchanged in the output, so
+  it is not copied; this line checks that the rebuilt ELF resolves the same.
+- `vector_patch=ADDR orig=WORD`: for a patched vector, the reset word the
+  packer overwrote (also in the SLI header as `app_reset`; the two must
+  agree).
+- `phdr=K type off vaddr paddr filesz memsz flags align`: every input program
+  header, `off` relative to the loadable area. The packer reads `PT_LOAD`s
+  for LMAs; the others are carried as they were.
+- `section=INDEX name type flags vma size align` and then, for a section with
+  bytes, `lma off from`, or for NOBITS `from`: every input section the
+  packer reads (allocated, nonzero size, not TLS). `from` is `xip` (bytes in
+  place in the image), `row.K` (bytes in row K, decoded), or for NOBITS
+  `row.K` (zero-filled) or `app` (left to the app). Other sections (symbols,
+  debug, attributes) are still in the output unchanged and are copied back.
+
+**Encoding.** One record per line, space-separated `key=value` fields,
+numbers in `0x` hex. ELF names are byte strings and may hold anything but
+NUL, so every name is escaped: bytes outside printable ASCII `0x21..0x7E`,
+and `%`, `=` and `,`, are written `%XX` (upper-case hex). Spaces, newlines,
+tabs, `=` and non-UTF-8 bytes in names all round-trip exactly. The record is
+pure ASCII.
+
+**Unpack.** `unpack` first checks every row CRC, `table_crc` and `image_crc`
+(the same checks as `info`), and refuses a mismatch. With the record it
+rebuilds the input: the XIP sections' bytes from the image, with the patched
+reset word restored; each row section's bytes decoded by the reference
+decoders and placed back at its LMA (initialised data stored at its LMA, as
+the linker had it); NOBITS sections as NOBITS; the input's program headers,
+entry and section table; no stub, header, fill or `.daisypack*` section.
+Packing it again gives the same packed image byte for byte (tested for every
+host-test and target-case layout). For the self-test apps the result is even
+the input file itself, but for the meaningless file offsets of NOBITS
+sections; that is not promised in general (non-loaded sections may sit at
+other file offsets).
+
+Without the record (an output from before it existed, or a copy whose
+section table was stripped or edited), unpack is **best effort**: one section
+per XIP span (split at the fill sections, if the section table survives) and
+per row, named `.xip.N`, `.row.K`, `.zero.K`, with VMA = LMA; a `PT_LOAD` per
+section with bytes; one symbol, the vectors (its name taken from the image's
+symbols if present, else `g_pfnVectors`); and `e_entry` set to the app's
+reset handler. It lists what it could not restore (names, flags, VMA != LMA
+placements, NOBITS sections the stub did not zero-fill, program headers,
+other symbols) and warns that a repack may differ. `info` says which kind an
+image is. An app packed with nothing to load is the app, and `unpack`
+refuses it as not a packed image.
 
 ### 13.8 Packaging **[open]**
 
