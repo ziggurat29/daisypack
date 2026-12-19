@@ -1,15 +1,10 @@
-/* The Daisy Seed stubs' self-description, read by the packer (not loaded). */
+/* The Daisy Seed stubs' self-description, read by the packer (not loaded).
+ * The Makefile compiles it once per variant, with DS_STUB_ID the variant name
+ * (the provenance string). */
 #include "daisypack_stub.h"
 
-#ifdef DS_HOST_STOCK_BL
-#define ID_HOST "daisy-seed-stock-bl"
-#else
-#define ID_HOST "daisy-seed-no-bl"
-#endif
-#ifdef DS_TIMING
-#define ID_TIMING "-timing"
-#else
-#define ID_TIMING ""
+#ifndef DS_STUB_ID
+#error "define DS_STUB_ID to the variant's name"
 #endif
 
 #define METHODS ((1u << DP_METHOD_IN_PLACE) | (1u << DP_METHOD_STORED) | \
@@ -21,12 +16,15 @@ const struct daisypack_info daisypack_info = {
     .abi = DP_INFO_ABI,
     .size = sizeof(struct daisypack_info),
     .methods = METHODS,
-    /* From the -fstack-usage (.su) files. The deepest decode chain is
-     * daisypack_core (16) -> decode (8) -> dp_lz4 (24) = 48 bytes. The hooks
-     * are called from daisypack_core, at depth 16, and use at most 8 (the
-     * failure and hand-off hooks), so the decode chain is the deepest.
-     * Plus 32 for a fault exception frame, rounded up to 8. */
+    /* From the -fstack-usage (.su) files, and the components' `stack` keys.
+     * The hooks are called from daisypack_core (16) through the table
+     * dispatch (dp_run_entry 8) and use at most 32 (the cache hooks): 56
+     * bytes, the deepest chain. The decode path is daisypack_core (16) ->
+     * dp_decode (4) -> decode_lz4 (8) -> dp_lz4 (24) = 52; the failure path
+     * 16 + 24 = 40. Plus 32 for a fault exception frame: 88. The packer's
+     * linker computes the same 88 by rule (core + dispatch + deepest
+     * component + 32); 96 is kept here as 8 bytes of slack. */
     .stack = 96,
     .work = {0},
-    .id = ID_HOST ID_TIMING,
+    .id = DS_STUB_ID,
 };

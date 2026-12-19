@@ -5,7 +5,9 @@
 
 extends = "daisy-seed-stock-bl"
 description = "Daisy Seed, no bootloader, image in internal flash"
-stub = "daisy-seed-no-bl.elf"
+# the stub library is inherited; the component list replaces the parent's
+components = ["ds_d2sram_clock", "ds_boot_info", "ds_fpu_enable",
+              "ds_fail_blink", "ds_cache_handoff"]
 
 [memory.flash]
 available = true

@@ -32,3 +32,8 @@ start:
     bl      daisypack_core          /* never returns */
     .ltorg
     .size daisypack_entry, . - daisypack_entry
+
+/* Component metadata (daisypack_comp.h); not loaded. The head's own code uses
+ * no stack: the first thing it does is set the stack pointer. */
+    .section .daisypack.comp, "a", %progbits
+    .asciz "name=head\nversion=1\nstack=0\nwork=0\nleaves=MSP set to daisypack_stack_top, PRIMASK set (core restores it)\ndesc=stub head and reset entry (format.md section 1)\n"

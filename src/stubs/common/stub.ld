@@ -34,6 +34,23 @@ SECTIONS
         KEEP(*(.daisypack.head))
         *(.text*)
         *(.rodata*)
+
+        /* Hook and decoder tables, 0-terminated, in section-name order (the
+         * .init_array.NNNNN idiom): see src/stubs/common/daisypack_comp.h. */
+        . = ALIGN(4);
+        dp_entry_fns = .;
+        KEEP(*(SORT_BY_NAME(.daisypack.fn.entry.*)))
+        LONG(0)
+        dp_bringup_fns = .;
+        KEEP(*(SORT_BY_NAME(.daisypack.fn.bringup.*)))
+        LONG(0)
+        dp_handoff_fns = .;
+        KEEP(*(SORT_BY_NAME(.daisypack.fn.handoff.*)))
+        LONG(0)
+        dp_decoders = .;
+        KEEP(*(SORT_BY_NAME(.daisypack.dec.*)))
+        LONG(0)    /* sentinel: method 0 (in place) is the core's, never here */
+
         . = ALIGN(4);
         daisypack_end = .;
     } :text
@@ -57,6 +74,8 @@ SECTIONS
     {
         *(.ARM.exidx*)
         *(.ARM.extab*)
+        /* Component metadata: read by the stub builder from the .o files. */
+        *(.daisypack.comp)
         *(.comment)
         *(.note*)
         *(.eh_frame*)

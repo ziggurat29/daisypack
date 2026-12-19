@@ -89,7 +89,7 @@ def pack(tmp_path, secs, syms, toml, profile_text=None, profile=None, tag="a"):
     cfg.write_text(f'profile = "{profile}"\n{toml}\n', encoding="utf-8")
     config = dp.load_config(cfg, [PROFILE_DIR])
     e = dp.read_elf(elf)
-    lay = dp.plan(e, config, dp.load_stub(config.profile, False))
+    lay = dp.plan(e, config, dp.resolve_stub(config, e, None, False))
     out = tmp_path / f"{tag}-out.elf"
     dp.write_output(out, dp.build_output(e, lay))
     return elf, out, lay
@@ -344,10 +344,11 @@ def test_dry_run_without_stub_reports_no_crcs(tmp_path):
     cfg = tmp_path / "a.toml"
     cfg.write_text(f'profile = "daisy-seed-stock-bl"\n{toml}\n', encoding="utf-8")
     config = dp.load_config(cfg, [PROFILE_DIR])
-    stub = dp.load_stub(config.profile, True)
+    e = dp.read_elf(elf)
+    stub = dp.resolve_stub(config, e, None, True)
     if stub.present:
         pytest.skip("board stub is built")
-    lay = dp.plan(dp.read_elf(elf), config, stub)
+    lay = dp.plan(e, config, stub)
     assert lay.packed is None
     assert "CRCs not computed (stub not built)" in dp.format_report(lay)
 

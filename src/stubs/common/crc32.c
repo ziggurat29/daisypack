@@ -1,7 +1,14 @@
 /* Reflected IEEE CRC-32 (poly 0xEDB88320), zlib.crc32 compatible, with a
  * 16-entry nibble table. dp_crc32(0, p, n) starts fresh; passing a previous
  * result continues it. */
-#include "daisypack_stub.h"
+#define DP_COMP_NAME "crc32"
+#include "daisypack_comp.h"
+
+DP_COMP("version=1\n"
+        "stack=8\n" /* -fstack-usage: dp_crc32 8, a leaf */
+        "work=0\n"
+        "leaves=nothing\n"
+        "desc=CRC-32 (zlib), used by the core for the table and row checks\n");
 
 static const u32 nibble[16] = {
     0x00000000u, 0x1DB71064u, 0x3B6E20C8u, 0x26D930ACu,

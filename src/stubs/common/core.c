@@ -4,60 +4,28 @@
  * launcher's PRIMASK (restored just before the jump to the app, so the app
  * starts with interrupts as the launcher left them), and the stack set.
  * Never returns.
+ *
+ * It owns the header checks, the table CRC, the row loop, the CRC verify and
+ * the jump. Everything else is a component: the hooks and decoders are
+ * reached through the four dispatch functions (daisypack_stub.h), which the
+ * component `dispatch` provides as table walks, or the packer's linker
+ * generates; any failure goes to daisypack_fail.
  */
-#include "daisypack_stub.h"
+#define DP_COMP_NAME "core"
+#include "daisypack_comp.h"
 
 #define SCB_VTOR (*(volatile u32 *)0xE000ED08u)
+
+DP_COMP("version=2\n"
+        "stack=16\n" /* -fstack-usage: daisypack_core 16 */
+        "work=0\n"
+        "leaves=VTOR set to the app's vector table, MSP and PRIMASK as the "
+        "app expects\n"
+        "desc=header checks, row loop, CRC checks, the jump to the app\n");
 
 static u32 crc_region(u32 crc, u32 addr, u32 n)
 {
     return dp_crc32(crc, (const u8 *)addr, n);
-}
-
-/* Copy or zero-fill; whole words when everything is aligned. */
-static void fill(u32 dst, u32 src, u32 n, int zero)
-{
-    u8 *d = (u8 *)dst;
-    const u8 *s = (const u8 *)src;
-
-    if (((dst | src | n) & 3u) == 0) {
-        u32 *dw = (u32 *)d;
-        const u32 *sw = (const u32 *)s;
-        for (n >>= 2; n; n--) {
-            *dw++ = zero ? 0u : *sw++;
-        }
-        return;
-    }
-    while (n--) {
-        *d++ = zero ? 0u : *s++;
-    }
-}
-
-/* Returns 0 on success, else a failure reason. `work` is the decoder work
- * area (unused by the methods here); the asm keeps the relocated symbol
- * load alive so the scratch-symbol relocation is always exercised. */
-static __attribute__((noinline)) u32 decode(const struct dp_row *r, u8 *work)
-{
-    __asm__ volatile("" : : "r"(work));
-    switch (r->method) {
-    case DP_METHOD_IN_PLACE:
-        return 0;
-    case DP_METHOD_STORED:
-        if (r->src_size != r->size) {
-            return DP_FAIL_DECODE;
-        }
-        fill(r->lma, r->src, r->size, 0);
-        return 0;
-    case DP_METHOD_LZ4:
-        return dp_lz4((const u8 *)r->src, r->src_size, (u8 *)r->lma, r->size)
-                   ? DP_FAIL_DECODE
-                   : 0;
-    case DP_METHOD_ZERO:
-        fill(r->lma, 0, r->size, 1);
-        return 0;
-    default: /* includes 3 (deflate): not built into this stub */
-        return DP_FAIL_METHOD;
-    }
 }
 
 void daisypack_core(const struct dp_header *h, u32 primask)
@@ -66,23 +34,23 @@ void daisypack_core(const struct dp_header *h, u32 primask)
 {
     u32 reason;
 
-    if (!daisypack_hook_entry()) {
+    if (!dp_run_entry()) {
         const struct dp_row *r;
         u32 i, crc, zero = 0;
 
-        daisypack_hook_bringup();
+        dp_run_bringup();
 
         if (h->magic != DP_SLI_MAGIC) {
-            daisypack_hook_failure(DP_FAIL_MAGIC);
+            daisypack_fail(DP_FAIL_MAGIC);
         }
         if (h->version != DP_SLI_VERSION) {
-            daisypack_hook_failure(DP_FAIL_VERSION);
+            daisypack_fail(DP_FAIL_VERSION);
         }
         if (h->header_size < DP_HEADER_MIN) {
-            daisypack_hook_failure(DP_FAIL_HDR_SIZE);
+            daisypack_fail(DP_FAIL_HDR_SIZE);
         }
         if (h->seg_size < DP_ROW_MIN) {
-            daisypack_hook_failure(DP_FAIL_SEG_SIZE);
+            daisypack_fail(DP_FAIL_SEG_SIZE);
         }
 
         /* table_crc: header with its own field read as 0, then the table */
@@ -92,23 +60,25 @@ void daisypack_core(const struct dp_header *h, u32 primask)
         r = (const struct dp_row *)((u32)h + h->header_size);
         crc = crc_region(crc, (u32)r, (u32)h->seg_count * h->seg_size);
         if (crc != h->table_crc) {
-            daisypack_hook_failure(DP_FAIL_TABLE_CRC);
+            daisypack_fail(DP_FAIL_TABLE_CRC);
         }
 
         for (i = h->seg_count; i; i--) {
-            reason = decode(r, daisypack_work);
+            /* daisypack_work is a scratch symbol: an R_ARM_ABS32 literal the
+             * packer points at the placed work area */
+            reason = dp_decode(r, daisypack_work);
             if (reason) {
-                daisypack_hook_failure(reason);
+                daisypack_fail(reason);
             }
             if ((r->flags & DP_ROW_FLAG_VERIFY) &&
                 crc_region(0, r->lma, r->size) != r->crc) {
-                daisypack_hook_failure(DP_FAIL_ROW_CRC);
+                daisypack_fail(DP_FAIL_ROW_CRC);
             }
             r = (const struct dp_row *)((u32)r + h->seg_size);
         }
 
         __asm__ volatile("dsb\n\tisb" : : : "memory");
-        daisypack_hook_handoff();
+        dp_run_handoff();
     }
 
     SCB_VTOR = h->app_vectors;

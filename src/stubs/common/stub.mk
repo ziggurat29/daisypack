@@ -1,34 +1,26 @@
-# Make fragment for a board's stub Makefile.
+# Make fragment for a board's stub Makefile, for a stub built from a list of
+# source files (components) linked together by ld. A board with several
+# variants may instead build its components once and link lists of them: see
+# src/stubs/daisy-seed/Makefile, which uses stub-flags.mk alone.
 #
 # Before including, set:
 #   STUB_NAME   output base name, e.g. "template"
 #   STUB_SRCS   the board's own .c/.S files (paths relative to the Makefile)
 # Optional:
 #   STUB_BUILD  build directory (default ../../../build/stubs/$(STUB_NAME))
-#   STUB_EXTRA_CFLAGS  extra compiler flags (e.g. -D defines of a variant)
+#   STUB_EXTRA_CFLAGS  extra compiler flags
 #
 # Provides: $(STUB_BUILD)/$(STUB_NAME).elf (linked at 0), the variables
 # STUB_OBJS, STUB_LDFLAGS and STUB_CC, and the targets "all" and "clean".
 
-STUB_COMMON := $(patsubst %/,%,$(dir $(lastword $(MAKEFILE_LIST))))
-STUB_BUILD  ?= ../../../build/stubs/$(STUB_NAME)
-STUB_CC     ?= arm-none-eabi-gcc
+include $(dir $(lastword $(MAKEFILE_LIST)))stub-flags.mk
 
-STUB_COMMON_SRCS := core.c lz4.c crc32.c head.S
+STUB_BUILD  ?= ../../../build/stubs/$(STUB_NAME)
+
 STUB_ALL_SRCS    := $(addprefix $(STUB_COMMON)/,$(STUB_COMMON_SRCS)) $(STUB_SRCS)
 STUB_OBJS        := $(addprefix $(STUB_BUILD)/,$(addsuffix .o,$(notdir $(basename $(STUB_ALL_SRCS)))))
 
-STUB_CFLAGS := -mcpu=cortex-m7 -mthumb -mfloat-abi=soft -Os -ffreestanding \
-    -nostdlib -fno-builtin -fno-tree-loop-distribute-patterns \
-    -ffunction-sections -fdata-sections -fno-unwind-tables \
-    -fno-asynchronous-unwind-tables -fstack-usage -Wall -Wextra -Werror \
-    -I$(STUB_COMMON) -MMD -MP
-
 STUB_CFLAGS += $(STUB_EXTRA_CFLAGS)
-
-# -q is --emit-relocs: the packer rebases the stub from those relocations.
-STUB_LDFLAGS := -mcpu=cortex-m7 -mthumb -mfloat-abi=soft -nostdlib \
-    -Wl,-q -Wl,--gc-sections -T $(STUB_COMMON)/stub.ld
 
 vpath %.c $(STUB_COMMON) $(sort $(dir $(STUB_SRCS)))
 vpath %.S $(STUB_COMMON) $(sort $(dir $(STUB_SRCS)))

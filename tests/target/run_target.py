@@ -439,16 +439,32 @@ def verdict(case, d):
     return not why, why
 
 
-def pack_case(case, r):
+STUB_LIBRARY = "build/stubs/daisy-seed/daisy-seed.a"
+
+
+def stub_args(case, linked):
+    """The pack options for the case's stub: the prebuilt ld variant, or
+    (--linked) a stub linked by daisypack from the component library, with
+    the profile's components and ds_timing for a -timing case. `linked` is
+    False, or the extra pack options as a list ([] for the default glue
+    mode)."""
+    if linked is False:
+        return ["--stub", case.stub], case.stub
+    extra = ["--stub-add", "ds_timing"] if case.timing else []
+    return ["--stub-library", STUB_LIBRARY] + extra + list(linked), STUB_LIBRARY
+
+
+def pack_case(case, r, linked=False):
     """Pack (and for the failure path, corrupt); check with `info`; write hex."""
+    sargs, sfile = stub_args(case, linked)
     if not r.dry:
-        missing = [p for p in (case.stub, case.app, case.config) if not (ROOT / p).is_file()]
+        missing = [p for p in (sfile, case.app, case.config) if not (ROOT / p).is_file()]
         if missing:
             raise RunnerError("missing " + ", ".join(missing) + " (run with --build)")
         (ROOT / OUT_DIR).mkdir(parents=True, exist_ok=True)
     py = [sys.executable, str(DAISYPACK)]
     r.run(py + ["pack", case.app, "-c", case.config, "--profile-dir", PROFILE_DIR,
-                "--stub", case.stub, "-o", case.packed], "pack")
+                *sargs, "-o", case.packed], "pack")
     if case.expect == "table_crc":
         r.note(f"corrupt table_crc of {case.packed}")
         if not r.dry:
@@ -467,13 +483,13 @@ def pack_case(case, r):
         write_hex(ROOT / case.packed, ROOT / case.hexfile, PROFILES[case.profile].region)
 
 
-def run_case(case, r, bootloader, no_board):
+def run_case(case, r, bootloader, no_board, linked=False):
     prof = PROFILES[case.profile]
     if (prof.target == "qspi" and bootloader is None and not no_board
             and r.flash_state != "bootloader"):
         return Result(case, "SKIP", ["DAISYPACK_BOOTLOADER_HEX is not set"])
     try:
-        pack_case(case, r)
+        pack_case(case, r, linked)
         if no_board:
             return Result(case, "PACKED")
         r.prepare(prof, case.hexfile, bootloader)
@@ -526,7 +542,17 @@ def main_cases(argv):
                     help="seconds from reset to reading (default: per profile)")
     ap.add_argument("-v", "--verbose", action="store_true",
                     help="echo commands and their output")
+    ap.add_argument("--linked", choices=("glue", "table", "prebuilt"),
+                    default="glue",
+                    help="the stub: linked by daisypack from the component "
+                         "library (glue, the default: generated dispatch and "
+                         "pruned decoders, as a plain pack; table: the "
+                         "ld-equivalent table mode), or prebuilt: the "
+                         "ld-built variant ELF")
     a = ap.parse_args(argv)
+    linked = {"prebuilt": False, "glue": [],
+              "table": ["--stub-table", "--stub-all-decoders",
+                        "--stub-ld-order"]}[a.linked]
     try:
         cases = select_cases(all_cases(), a.cases)
     except RunnerError as e:
@@ -553,7 +579,7 @@ def main_cases(argv):
     results = []
     for c in cases:
         print(f"{c.name}")
-        res = run_case(c, r, bl, a.no_board)
+        res = run_case(c, r, bl, a.no_board, linked)
         results.append(res)
         print(f"  {res.status:6} {c.name}")
         for ln in res.lines:

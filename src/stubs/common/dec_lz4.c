@@ -1,8 +1,16 @@
-/* LZ4 block decoder (no frame, no size prefix). Bounds-safe against both
- * the source and the destination; accepts exactly what the packer's
- * reference decoder accepts: the block must end with a literals-only
- * sequence, and must decode to exactly dst_size bytes. */
-#include "daisypack_stub.h"
+/* Storage method 2: LZ4 block decoder (no frame, no size prefix).
+ * Bounds-safe against both the source and the destination; accepts exactly
+ * what the packer's reference decoder accepts: the block must end with a
+ * literals-only sequence, and must decode to exactly dst_size bytes. */
+#define DP_COMP_NAME "dec_lz4"
+#include "daisypack_comp.h"
+
+/* -fstack-usage: decode_lz4 8 + dp_lz4 24 = 32 (dp_lz4 may be inlined). */
+DP_COMP("version=1\n"
+        "stack=32\n"
+        "work=0\n"
+        "leaves=nothing\n"
+        "desc=decoder for method 2 (LZ4 block)\n");
 
 static u32 lenext(const u8 **sp, const u8 *se, u32 n, int *bad)
 {
@@ -70,3 +78,13 @@ int dp_lz4(const u8 *s, u32 src_size, u8 *d, u32 dst_size)
     }
     return d == de ? 0 : -1;
 }
+
+static u32 decode_lz4(const struct dp_row *r, u8 *work)
+{
+    (void)work;
+    return dp_lz4((const u8 *)r->src, r->src_size, (u8 *)r->lma, r->size)
+               ? DP_FAIL_DECODE
+               : 0;
+}
+
+DP_DECODER(02, DP_METHOD_LZ4, decode_lz4);

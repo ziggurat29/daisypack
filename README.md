@@ -16,9 +16,10 @@ Seed as its first target profile.)
 
 Working on the Daisy Seed: `pack` and `info`, LZ4, and stubs for the stock
 Daisy bootloader and for no bootloader, verified on hardware
-(`tests/target/`). Stubs are prebuilt for now, so `pack --stub` is needed.
-The design, including the proposed move to stubs assembled from
-components, is [docs/self-loading-image.md](docs/self-loading-image.md).
+(`tests/target/`). The stub is linked at pack time from a component library
+(`pack --stub-library`, or the profile's `stub_library`); `pack --stub` still
+takes a prebuilt one. The design is
+[docs/self-loading-image.md](docs/self-loading-image.md).
 
 ## Documents
 
@@ -32,7 +33,8 @@ components, is [docs/self-loading-image.md](docs/self-loading-image.md).
 ## What is vended
 
 The vended form is not this repo. It is a bundle: `daisypack.py` (one file,
-stdlib only), plus a TOML and a prebuilt stub ELF per profile. It is built
+stdlib only), plus a TOML per profile and one stub component library per
+platform. It is built
 into `dist/` and attached to GitHub releases.
 
 ## Clone

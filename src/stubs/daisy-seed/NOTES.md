@@ -187,7 +187,7 @@ relevant.
   2026-12-18**: yes, by far.
 
   **Variants.** These are the experiment variants (`make experiments`;
-  `DS_ICACHE`, `DS_DCACHE`, `DS_PROBE` in `hooks.c`):
+  the components `ds_cache_enable` and `ds_probe`, section 9):
   - the entry hook turns the caches on;
   - the hand-off hook puts CCR back as the launcher left it. It cleans and
     invalidates the D-cache and invalidates the I-cache.
@@ -229,23 +229,33 @@ relevant.
   Caches are the obvious first candidate for a component (design section
   13), on by default for Daisy.
 - **Cache maintenance at the hand-off [measured 2026-12-18].** Every
-  variant now does this in `caches_handoff`, whoever turned the caches on:
+  variant does this in the component `ds_cache_handoff`, whoever turned the
+  caches on:
   1. clean and invalidate the D-cache if it is on;
   2. invalidate the I-cache;
   3. leave the launcher's enables.
 
-  This adds about 150 B to the default stubs (stock-bl 1008 B, no-bl
-  1124 B).
+  This added about 150 B to the default stubs (as one source file: stock-bl
+  1008 B, no-bl 1124 B; as components, section 9: 1164 B and 1340 B).
 
-  **Test.** `DS_SIM_LAUNCHER_CACHES` fakes a launcher that left both caches
-  on. Before turning them on, it writes 0xDEADBEEF over the first 128 KiB
-  of AXI SRAM, so the previous run's bytes cannot hide a missing clean.
+  **It is the last hand-off hook** (sort key 99999). Before 2026-12-18 it ran
+  first, so the `boot_info` and diagnostic words that the other hand-off hooks
+  write to backup SRAM (cacheable under the default memory map) could stay
+  dirty in a D-cache the launcher had left on. The failure path has the same
+  need: `ds_fail_dfu` and `ds_fail_blink` call `ds_dcache_clean_all` after
+  their writes and before the reset or the blink.
+
+  **Test.** The component `ds_sim_launcher_caches` fakes a launcher that left
+  both caches on. Before turning them on, it writes 0xDEADBEEF over the first
+  128 KiB of AXI SRAM, so the previous run's bytes cannot hide a missing
+  clean.
 
   **Results** (self-test, `make experiments`):
   - the simulated launcher, with no-bl, stock-bl, and stock-bl plus the
     cache component: all pass;
-  - the negative control (`DS_TEST_SKIP_HANDOFF_MAINT`): the ram image
-    **fails**, with no app result written. The loaded code was still in
+  - the negative control (`daisy-seed-no-bl-simlc-nomaint`: no
+    `ds_cache_handoff`): the ram image **fails**, with no app result
+    written. The loaded code was still in
     the D-cache when the app fetched it.
 
   The mixed image passed even uncleaned. Its code runs in place or from
@@ -256,3 +266,116 @@ relevant.
   any HAL init).
 - The largest image the stock bootloader's DFU and SD paths accept in QSPI.
 - The size of the QSPI tail (section 6).
+
+## 9. Components
+
+The stub is a list of separately compiled components (`components/*.c`, and
+the generic ones in `../common/`), not one source with `#ifdef`s. Each is
+compiled once into `build/stubs/daisy-seed/obj/` and archived as
+`build/stubs/daisy-seed/daisy-seed.a` (checked by `daisypack check-library`
+as it is built). The packer links a stub from that archive at pack time
+(`pack --stub-library`), with the profile's `components`; each variant in
+`variants.mk` is a component list that the Makefile links with `stub.ld`, the
+reference the packer's linker is tested against. The metadata (keys, sort
+keys, roles, the rule for multiply defined symbols) is documented in
+`../common/daisypack_comp.h` and `../common/README.md`.
+
+| Component | Phase, order | Provides (alternatives group) | Parameters |
+|---|---|---|---|
+| `ds_bkp` | none (helper `ds_bkp_enable`) | | |
+| `ds_d2sram_clock` | bringup 500 | | |
+| `ds_cache_util` | none (helpers `ds_dcache_setway`, `ds_caches_on`) | | |
+| `ds_cache_handoff` (`role=cache-maintenance`) | handoff 99999 | `ds_dcache_clean_all` (default) | |
+| `ds_nomaint` (test only) | none | `ds_dcache_clean_all` | |
+| `ds_ccr_now` | none | `ds_launcher_ccr` (default) | |
+| `ds_cache_enable` | entry 200 | `ds_launcher_ccr` | `ds_cache_ic`, `ds_cache_dc` |
+| `ds_boot_info` | handoff 500 | | |
+| `ds_fpu_enable` | handoff 510 | | |
+| `ds_timing` | entry 900, handoff 900 | | |
+| `ds_fail_dfu` | none | `daisypack_fail` (no default) | |
+| `ds_fail_blink` | none | `daisypack_fail` (no default) | none (the LED, PC7, and the blink rate are constants) |
+| `ds_probe` | entry 110 | | |
+| `ds_sim_launcher_caches` | entry 100 | | |
+
+Generic: `head`, `core`, `crc32`, `fill`, `dec_stored` (method 1), `dec_zero`
+(method 4), `dec_lz4` (method 2), and `dispatch` (the table walk; `ld`
+builds only, the packer's linker generates its own).
+
+Variants (component lists; the generic ones, `ds_bkp`, `ds_d2sram_clock` and
+`ds_cache_util` are in all):
+
+| Variant | Host and failure | Hand-off | Plus |
+|---|---|---|---|
+| `daisy-seed-stock-bl` | `ds_fail_dfu` | `ds_cache_handoff`, `ds_ccr_now` | |
+| `daisy-seed-no-bl` | `ds_fail_blink`, `ds_boot_info`, `ds_fpu_enable` | as above | |
+| `-timing` | | | `ds_timing` |
+| `-probe` | | | `ds_timing`, `ds_probe` |
+| `-ic`, `-icdc` | | `ds_cache_handoff`, `ds_cache_enable` (in place of `ds_ccr_now`) | `ds_timing`; `-ic` has `ds_cache_dc` = 0 |
+| `-simlc` | | | `ds_timing`, `ds_sim_launcher_caches` |
+| `daisy-seed-no-bl-simlc-nomaint` | as no-bl | `ds_nomaint` in place of `ds_cache_handoff` and `ds_ccr_now` | `ds_timing`, `ds_sim_launcher_caches` |
+
+**Order of operations**, each phase a table in sort-key order:
+
+- entry: `ds_sim_launcher_caches` (100), `ds_probe` (110), `ds_cache_enable`
+  (200), `ds_timing` (900);
+- bring-up: `ds_d2sram_clock` (500);
+- hand-off: `ds_boot_info` (500), `ds_fpu_enable` (510), `ds_timing` (900),
+  `ds_cache_handoff` (99999). (`ds_fpu_enable` was 500 and came after
+  `ds_boot_info` by name only; check-library refuses that, so it is 510: the
+  same order, now stated.)
+
+Compared with the single `hooks.c`, one thing changed: the cache maintenance
+is last in the hand-off (section 8), not first. A consequence: the `ds_timing`
+cycle count no longer includes the maintenance (a few hundred cycles; the
+D-cache clean is a walk over the sets and ways, so it is longer if the D-cache
+is on).
+
+**Alternatives.** `ds_launcher_ccr` returns the CCR the launcher left: either
+the current one (`ds_ccr_now`, the default) or the one `ds_cache_enable` saved
+in backup SRAM before it turned caches on. `daisypack_fail` has two
+definitions, by host, with no default. `ds_dcache_clean_all` is the failure
+path's clean of a D-cache that may be on; the negative control swaps in a
+no-op so that its failure path does not pull `ds_cache_handoff` back in.
+
+**Size.** The shipped variants grew by 156 to 240 B over the single source
+(as one file: 1008 to 1184 B; as components: 1164 to 1424 B), since each
+component has its own literal pool and table entry, and the decoders, hooks
+and failure path are reached through tables or by symbol. Moving the table
+walks out of `core.c` into `dispatch.c` (so that the packer's linker can
+replace them) added 36 B more to the `ld` builds (1200 to 1460 B).
+
+The packer's linker wins it back by deciding offline what the `ld` build
+decides at run time (measured 2026-12-19, `daisy-seed.a`, the variants'
+component lists; bytes of loadable stub):
+
+| Variant | one file | `ld` | linked, table mode | generated dispatch | + decoders used, LZ4+zero rows | + decoders used, stored+zero rows |
+|---|---|---|---|---|---|---|
+| `daisy-seed-stock-bl` | 1008 | 1200 | 1200 | 1072 | 1036 | 844 |
+| `daisy-seed-no-bl` | 1124 | 1328 | 1328 | 1208 | 1172 | 980 |
+| `daisy-seed-stock-bl-timing` | 1084 | 1284 | 1284 | 1160 | 1124 | 932 |
+| `daisy-seed-no-bl-timing` | 1184 | 1412 | 1412 | 1288 | 1252 | 1060 |
+
+(The last two columns also have the padding-aware layout, which saves 0 to
+4 B.) With LZ4 rows the stub is still 28 to 68 B over the single source; with
+stored rows it is 124 to 164 B under it. Two parts of that are measured:
+duplicate literal-pool words across components (the RCC/PWR page base in up
+to three pools, the DWT base in two: 4 to 12 B, and merging them would mean
+rewriting code, not relinking, so the linker does not try), and, until
+2026-12-19, the patchable parameters of `ds_fail_blink` (48 B: 12 B of
+words, and 36 B more code to load them than to use constants). Those are
+constants now: the Daisy Seed's user LED is fixed at PC7, so there is
+nothing to decide after the build, and a board with another LED would have
+its own fail component. The no-bl rows above are the figures after that
+change (before it: `ld` 1376 and 1460, linked 1220 and 1300 with LZ4 rows,
+1028 and 1108 with stored rows). The rest is what separate compilation
+costs in general: calls and literal pools the compiler could share or
+inline within one file.
+
+The history, in bytes of loadable stub with LZ4 rows (the default), for the
+four shipped compositions in the order of the table above:
+
+| Stage | Sizes |
+|---|---|
+| one source with `#ifdef`s (before the split) | 1008, 1124, 1084, 1184 |
+| components linked by `ld` (end of stage A) | 1164, 1340, 1248, 1424 |
+| components linked by the packer (now) | 1036, 1172, 1124, 1252 |

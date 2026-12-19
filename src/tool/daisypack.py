@@ -88,6 +88,12 @@ R_ARM_PCREL = {
     103: "R_ARM_THM_JUMP8", 104: "R_ARM_THM_ALU_PREL_11_0",
     105: "R_ARM_THM_PC12",
 }
+# Absolute, and not rebased by read_stub's path (only the stub linker's own
+# output, which records the whole value, may carry them).
+R_ARM_THM_MOVW_ABS_NC, R_ARM_THM_MOVT_ABS = 47, 48
+R_ARM_OTHER = {5: "R_ARM_ABS16", 6: "R_ARM_ABS12", 8: "R_ARM_ABS8",
+               38: "R_ARM_TARGET1", 47: "R_ARM_THM_MOVW_ABS_NC",
+               48: "R_ARM_THM_MOVT_ABS"}
 
 
 class DaisypackError(Exception):
@@ -376,6 +382,8 @@ class Symbol:
     value: int
     type: int    # STT_*
     shndx: int   # SHN_UNDEF (0), SHN_ABS (0xFFF1), or a section index
+    bind: int = 0  # STB_*
+    size: int = 0
 
 
 @dataclass
@@ -387,6 +395,8 @@ class Elf:
     sections: list
     symbols: dict  # name -> value (defined symbols only)
     symtab: list = field(default_factory=list)  # Symbol, by index (relocs)
+    etype: int = 0   # e_type: 1 for a relocatable object
+    machine: int = 0
 
     def section_bytes(self, sec):
         return self.data[sec.offset:sec.offset + sec.size]
@@ -413,6 +423,12 @@ def read_elf(path):
             data = f.read()
     except OSError as e:
         raise DaisypackError(f"cannot read {path}: {e.strerror or e}")
+    return parse_elf(data, path)
+
+
+def parse_elf(data, path):
+    """An ELF32 little-endian file from its bytes; `path` names it in errors
+    (a file, or an archive member)."""
     if len(data) < 16 or data[:4] != b"\x7fELF":
         raise DaisypackError(f"{path}: not an ELF file")
     if data[4] != 1:
@@ -450,15 +466,16 @@ def read_elf(path):
         if strsec is None:
             continue
         for k in range(sec.size // 16):
-            nm, val, _sz, info, _oth, shndx = _unpack(
+            nm, val, sz, info, _oth, shndx = _unpack(
                 "<IIIBBH", data, sec.offset + k * 16, "symbol")
             name = _cstr(data, strsec.offset + nm) if nm else ""
-            symtab.append(Symbol(name, val, info & 0xF, shndx))
+            symtab.append(Symbol(name, val, info & 0xF, shndx, info >> 4, sz))
             if shndx == 0 or nm == 0:
                 continue
             symbols.setdefault(name, val)
         break  # one SHT_SYMTAB per file; relocations index into it
-    return Elf(path, data, e_entry, segments, sections, symbols, symtab)
+    return Elf(path, data, e_entry, segments, sections, symbols, symtab,
+               e_type, e_machine)
 
 
 def loadable_sections(elf):
@@ -519,6 +536,9 @@ class Profile:
     sp_reject: list
     entry_accept: list
     scratch_memory: str = None   # RAM range whose top holds the stub's scratch
+    stub_library: Path = None    # component library (.a) to link a stub from
+    components: list = field(default_factory=list)  # the stub's components
+    stub_params: dict = field(default_factory=dict)  # [stub.params]
 
 
 @dataclass
@@ -541,6 +561,9 @@ class Config:
     sections: dict    # section name -> {"method": .., "verify": ..} (subset)
     vectors: str      # app vectors symbol, or None
     reserves: list
+    stub_add: list = field(default_factory=list)      # app [stub] add
+    stub_remove: list = field(default_factory=list)   # app [stub] remove
+    stub_params: dict = field(default_factory=dict)   # app [stub.params]
 
 
 def _read_toml(path):
@@ -594,7 +617,27 @@ def _find_profile(name, dirs):
 
 
 _PROFILE_KEYS = {"description", "stub", "vectors", "extends", "memory",
-                 "region", "host", "scratch"}
+                 "region", "host", "scratch", "stub_library", "components"}
+_STUB_TABLE_KEYS = {"params"}                     # a profile's [stub] table
+_APP_STUB_KEYS = {"add", "remove", "params"}      # an app config's [stub]
+
+
+def _stub_params(t, where):
+    out = {}
+    if not isinstance(t, dict):
+        raise DaisypackError(f"{where}: expected a table of NAME = value")
+    for k, v in t.items():
+        if not _is_int(v) or not 0 <= v <= 0xFFFFFFFF:
+            raise DaisypackError(f"{where}: {k} = {v!r} is not a 32-bit "
+                                 f"unsigned integer")
+        out[k] = v
+    return out
+
+
+def _name_list(v, where):
+    if not isinstance(v, list) or not all(isinstance(x, str) and x for x in v):
+        raise DaisypackError(f"{where}: expected a list of component names")
+    return list(v)
 _MEMORY_KEYS = {"kind", "start", "size", "limit", "available", "why"}
 
 
@@ -613,13 +656,37 @@ def _load_profile_dict(path, dirs, stack):
             _check_keys(d[tbl], keys, f"{where} [{tbl}]")
     for mname, m in d.get("memory", {}).items():
         _check_keys(m, _MEMORY_KEYS, f"{where} [memory.{mname}]")
-    if "stub" in d:
+    # `stub` is a prebuilt stub ELF (a string), or a table ([stub.params])
+    # for a stub linked from `stub_library`
+    if isinstance(d.get("stub"), str):
         d["stub"] = str((path.parent / d["stub"]).resolve())
+    elif "stub" in d:
+        _check_keys(d["stub"], _STUB_TABLE_KEYS, f"{where} [stub]")
+        d["stub_params"] = _stub_params(d["stub"].get("params", {}),
+                                        f"{where} [stub.params]")
+        del d["stub"]
+    if "stub_library" in d:
+        if not isinstance(d["stub_library"], str):
+            raise DaisypackError(f"{where}: stub_library must be a path")
+        d["stub_library"] = str((path.parent / d["stub_library"]).resolve())
+    if "components" in d:
+        _name_list(d["components"], f"{where} components")
+    if "stub" in d and "stub_library" in d:
+        raise DaisypackError(f"{where}: 'stub' (a prebuilt stub) and "
+                             f"'stub_library' (a stub linked at pack time) are "
+                             f"exclusive")
     parent_name = d.pop("extends", None)
     if parent_name is None:
         return d
     parent_path = _find_profile(parent_name, [path.parent] + list(dirs))
     parent = _load_profile_dict(parent_path, dirs, stack + [path])
+    # a child's prebuilt stub replaces an inherited library, and vice versa
+    # (`components` and [stub.params] stay: they describe the composition,
+    # which --stub-library links when the profile names a prebuilt stub)
+    if "stub" in d:
+        parent.pop("stub_library", None)
+    if "stub_library" in d:
+        parent.pop("stub", None)
     return _deep_merge(parent, d)
 
 
@@ -637,7 +704,9 @@ def _ranges(v, where):
 
 def _build_profile(d, name, path):
     where = f"profile {name}"
-    for req in ("stub", "memory", "region"):
+    if "stub" not in d and "stub_library" not in d:
+        raise DaisypackError(f"{where}: missing 'stub' (or 'stub_library')")
+    for req in ("memory", "region"):
         if req not in d:
             raise DaisypackError(f"{where}: missing '{req}'")
     memory = {}
@@ -667,15 +736,18 @@ def _build_profile(d, name, path):
         if sc.get("place", "top") != "top":
             raise DaisypackError(f"{where} [scratch]: place must be \"top\" "
                                  f"(the only placement so far)")
-    return Profile(name, path, d.get("description", ""), Path(d["stub"]),
+    lib = d.get("stub_library")
+    return Profile(name, path, d.get("description", ""),
+                   Path(d["stub"]) if "stub" in d else None,
                    d.get("vectors"), memory, r["start"], r["limit"],
                    _ranges(host.get("sp_reject", []), f"{where} host.sp_reject"),
                    _ranges(host.get("entry_accept", []), f"{where} host.entry_accept"),
-                   scratch_mem)
+                   scratch_mem, Path(lib) if lib else None,
+                   list(d.get("components", [])), dict(d.get("stub_params", {})))
 
 
 _APP_KEYS = {"profile", "defaults", "sections", "app", "reserve", "region",
-             "memory"}
+             "memory", "stub"}
 
 
 def _check_method(m, where):
@@ -767,7 +839,13 @@ def load_config(app_toml, profile_dirs=()):
                                  f"{hexa(mem.limit)}; app configs may only narrow")
         mem.limit = lim
 
-    return Config(app_toml, prof, method, verify, sections, vectors, reserves)
+    st = d.get("stub", {})
+    _check_keys(st, _APP_STUB_KEYS, f"{where} [stub]")
+    add = _name_list(st.get("add", []), f"{where} [stub] add")
+    remove = _name_list(st.get("remove", []), f"{where} [stub] remove")
+    sparams = _stub_params(st.get("params", {}), f"{where} [stub.params]")
+    return Config(app_toml, prof, method, verify, sections, vectors, reserves,
+                  add, remove, sparams)
 
 
 # ---------------------------------------------------------------------------
@@ -789,6 +867,9 @@ class Reloc:
     type: int
     symbol: str          # name, or the scratch symbol it targets; "" = in-stub
     scratch: str = ""    # the SCRATCH_SYMBOLS name, if this is a scratch ref
+    value: int = 0       # MOVW/MOVT only: the full 32-bit value at base 0
+                         # (a MOVT holds only the high half, so the carry from
+                         # the low half needs the whole value)
 
 
 @dataclass
@@ -804,12 +885,14 @@ class StubInfo:
     relocs: list = field(default_factory=list)  # Reloc, ABS32 only
     rel_counts: dict = field(default_factory=dict)  # type name -> count
     align: int = 8       # placement alignment the stub needs
+    linked: object = None  # LinkedStub, if linked from a library (not read)
+    symbols: dict = field(default_factory=dict)  # linked: name -> offset
 
 
 def _reloc_name(t):
     if t == R_ARM_ABS32:
         return "R_ARM_ABS32"
-    return R_ARM_PCREL.get(t, f"type {t}")
+    return R_ARM_PCREL.get(t, R_ARM_OTHER.get(t, f"type {t}"))
 
 
 def _parse_info(path, elf):
@@ -983,6 +1066,11 @@ def rebase_stub(stub, base, scratch):
             add = scratch[r.scratch]
         else:
             add = base
+        if r.type in (R_ARM_THM_MOVW_ABS_NC, R_ARM_THM_MOVT_ABS):
+            # only a linked-from-library stub has these (read_stub refuses
+            # them): the whole value is kept in the Reloc
+            _rel_put(out, r.offset, r.type, (r.value + add) & 0xFFFFFFFF)
+            continue
         (w,) = struct.unpack_from("<I", out, r.offset)
         struct.pack_into("<I", out, r.offset, (w + add) & 0xFFFFFFFF)
     return bytes(out)
@@ -995,6 +1083,1345 @@ def load_stub(profile, dry_run):
             raise DaisypackError(f"stub {path} not found (not built?)")
         return StubInfo(path, False, PLACEHOLDER_STUB_SIZE)
     return read_stub(path)
+
+
+# ---------------------------------------------------------------------------
+# Stub linker (design section 13): a stub linked from a component library.
+#
+# A library is an ar archive of relocatable ELF32 ARM objects, one component
+# each, every one carrying its metadata in .daisypack.comp
+# (src/stubs/common/daisypack_comp.h). The linker selects components, drops
+# unreferenced sections, lays the rest out from offset 0 and applies the
+# relocations itself, so the result is the same StubInfo an ld-built stub
+# gives read_stub(): one blob at 0, head first, scratch symbols referenced by
+# R_ARM_ABS32, and the in-stub ABS32 words recorded for rebase_stub().
+#
+# Written from the ELF and ARM ELF (AAELF32) specifications and the stub
+# contract; it implements only what stub components need.
+
+ET_REL, EM_ARM = 1, 40
+STB_LOCAL, STB_GLOBAL, STB_WEAK = 0, 1, 2
+STT_NOTYPE, STT_OBJECT, STT_FUNC, STT_FILE = 0, 1, 2, 4
+SHN_COMMON = 0xFFF2
+R_ARM_REL32, R_ARM_THM_CALL, R_ARM_THM_JUMP24 = 3, 10, 30
+R_ARM_THM_JUMP19, R_ARM_THM_JUMP11, R_ARM_THM_JUMP8 = 51, 102, 103
+# The relocations a component may use (design 13.4, plus THM_JUMP19).
+LINK_RELOCS = (R_ARM_ABS32, R_ARM_REL32, R_ARM_THM_CALL, R_ARM_THM_JUMP24,
+               R_ARM_THM_JUMP19, R_ARM_THM_JUMP11, R_ARM_THM_JUMP8,
+               R_ARM_THM_MOVW_ABS_NC, R_ARM_THM_MOVT_ABS)
+_THUMB_BRANCH = {R_ARM_THM_CALL: 1 << 24, R_ARM_THM_JUMP24: 1 << 24,
+                 R_ARM_THM_JUMP19: 1 << 20, R_ARM_THM_JUMP11: 1 << 11,
+                 R_ARM_THM_JUMP8: 1 << 8}   # range: -r <= offset < r
+
+COMP_KEYS = ("name", "version", "phase", "order", "method", "provides",
+             "default", "requires", "stack", "work", "params", "leaves",
+             "desc", "role")
+COMP_MAIN_REQUIRED = ("version", "stack", "work", "leaves", "desc")
+ROLE_CACHE, ROLE_DISPATCH = "cache-maintenance", "dispatch"
+COMP_ROLES = (ROLE_CACHE, ROLE_DISPATCH)
+HOOK_PHASES = ("entry", "bringup", "handoff")
+HANDOFF_CACHE_ORDER = "99999"
+ALWAYS_COMPONENTS = ("head", "core")
+TABLE_SYMBOLS = {"entry": "dp_entry_fns", "bringup": "dp_bringup_fns",
+                 "handoff": "dp_handoff_fns", "decoders": "dp_decoders"}
+DISPATCH_SYMBOLS = {"entry": "dp_run_entry", "bringup": "dp_run_bringup",
+                    "handoff": "dp_run_handoff", "decoders": "dp_decode"}
+STUB_RECORD_SECTION = ".daisypack.stub"
+EXC_FRAME = 32      # a fault's exception frame, counted in the stub's stack
+GLUE = "(generated)"
+TABLES = "(tables)"
+METHOD_FAIL_REASON = 6   # DP_FAIL_METHOD
+
+
+# ---- ar archives
+
+def read_archive(path):
+    """[(member name, bytes)] of an ar archive, in archive order."""
+    path = Path(path)
+    try:
+        data = path.read_bytes()
+    except OSError as e:
+        raise DaisypackError(f"cannot read {path}: {e.strerror or e}")
+    return parse_archive(data, str(path))
+
+
+def parse_archive(data, where):
+    """GNU (and SysV) ar: "!<arch>\\n", then 60-byte member headers, each
+    member padded to an even offset. "/" (the symbol index) is skipped; "//"
+    holds the long names, which members name as "/<offset>"."""
+    if not data.startswith(b"!<arch>\n"):
+        raise DaisypackError(f"{where}: not an ar archive")
+    pos, longnames, out = 8, b"", []
+    while pos < len(data):
+        if data[pos:pos + 1] == b"\n":      # stray padding
+            pos += 1
+            continue
+        hdr = data[pos:pos + 60]
+        if len(hdr) < 60 or hdr[58:60] != b"`\n":
+            raise DaisypackError(f"{where}: bad member header at offset {pos}")
+        name = hdr[0:16].decode("ascii", "replace").rstrip(" ")
+        try:
+            size = int(hdr[48:58].decode("ascii").strip())
+        except ValueError:
+            raise DaisypackError(f"{where}: bad member size at offset {pos}") from None
+        body = data[pos + 60:pos + 60 + size]
+        if len(body) != size:
+            raise DaisypackError(f"{where}: member {name!r} is truncated")
+        pos += 60 + size + (size & 1)
+        if name in ("/", "/SYM64/", "__.SYMDEF", "__.SYMDEF SORTED"):
+            continue
+        if name == "//":
+            longnames = body
+            continue
+        if name.startswith("/") and name[1:].isdigit():
+            off = int(name[1:])
+            end = longnames.find(b"\n", off)
+            if off >= len(longnames) or end < 0:
+                raise DaisypackError(f"{where}: member {name!r}: no such long name")
+            name = longnames[off:end].decode("utf-8", "replace").rstrip("/")
+        elif name.startswith("#1/") and name[3:].isdigit():   # BSD long name
+            n = int(name[3:])
+            name, body = body[:n].decode("utf-8", "replace").rstrip("\0"), body[n:]
+        else:
+            name = name[:-1] if name.endswith("/") else name
+        out.append((name, bytes(body)))
+    return out
+
+
+# ---- components
+
+@dataclass
+class Hook:
+    phase: str
+    order: str
+    sec: int          # index of its .daisypack.fn section in the object
+
+
+@dataclass
+class Decoder:
+    method: int
+    sec: int          # index of its .daisypack.dec section
+
+
+@dataclass
+class Component:
+    name: str
+    member: str
+    elf: Elf
+    meta: dict        # the main record
+    hooks: list
+    decoders: list
+    defs: dict        # global symbol name -> Symbol
+    relocs: dict      # target section index -> [(offset, type, symbol index)]
+    problems: list    # what check-library reports; the linker refuses them
+
+    def keys(self, k):
+        return [x.strip() for x in self.meta.get(k, "").split(",") if x.strip()]
+
+    def num(self, k):
+        v = self.meta.get(k, "0")
+        return int(v) if v.isdigit() else 0
+
+    @property
+    def role(self):
+        return self.meta.get("role", "")
+
+    @property
+    def version(self):
+        return self.meta.get("version", "?")
+
+
+def _comp_records(elf, probs):
+    recs = []
+    for s in elf.sections:
+        if s.name != ".daisypack.comp":
+            continue
+        blob = bytes(elf.section_bytes(s))
+        if blob and not blob.endswith(b"\0"):
+            probs.append(".daisypack.comp does not end with a NUL")
+        for raw in blob.split(b"\0"):
+            if not raw.strip():
+                continue
+            rec = {}
+            for line in raw.decode("utf-8", "replace").split("\n"):
+                if not line:
+                    continue
+                k, eq, v = line.partition("=")
+                if not eq:
+                    probs.append(f"record line {line!r} is not key=value")
+                    continue
+                if k not in COMP_KEYS:
+                    probs.append(f"unknown metadata key {k!r}")
+                if k in rec:
+                    probs.append(f"key {k!r} repeated in one record")
+                rec[k] = v
+            recs.append(rec)
+    return recs
+
+
+def parse_component(member, data, where=""):
+    """A Component from one archive member's bytes. Problems with the
+    metadata are collected (Component.problems), not raised: check-library
+    reports them all at once, and the linker refuses a component that has
+    any."""
+    elf = parse_elf(data, f"{where}({member})" if where else member)
+    probs = []
+    if elf.etype != ET_REL:
+        probs.append("not a relocatable object (ET_REL)")
+    if elf.machine != EM_ARM:
+        probs.append(f"ELF machine {elf.machine}, not ARM")
+    recs = _comp_records(elf, probs)
+    stem = member[:-2] if member.endswith(".o") else member
+    names = {r.get("name") for r in recs}
+    if not recs:
+        probs.append("no .daisypack.comp metadata record")
+        name = stem
+    elif len(names) != 1 or None in names:
+        probs.append(f"its records name {sorted(map(str, names))}; one name "
+                     f"in every record")
+        name = next((n for n in names if n), stem)
+    else:
+        name = names.pop()
+    mains = [r for r in recs if "phase" not in r and "method" not in r]
+    if recs and len(mains) != 1:
+        probs.append(f"{len(mains)} main records (want exactly one, DP_COMP)")
+    meta = mains[0] if mains else {"name": name}
+    if mains:
+        for k in COMP_MAIN_REQUIRED:
+            if k not in meta:
+                probs.append(f"main record has no '{k}'")
+        if "version" in meta and not (meta["version"].isdigit() and
+                                      int(meta["version"]) >= 1):
+            probs.append(f"version {meta['version']!r} is not an integer >= 1")
+        for k in ("stack", "work"):
+            if k in meta and not meta[k].isdigit():
+                probs.append(f"{k} {meta[k]!r} is not a non-negative integer")
+        if meta.get("stack", "0").isdigit() and int(meta.get("stack", "0")) % 4:
+            probs.append(f"stack {meta['stack']} is not a multiple of 4")
+        if meta.get("role", "") and meta["role"] not in COMP_ROLES:
+            probs.append(f"unknown role {meta['role']!r} (known: "
+                         f"{', '.join(COMP_ROLES)})")
+    want_hooks, want_decs = [], []
+    for r in recs:
+        if "phase" in r:
+            if r["phase"] not in HOOK_PHASES:
+                probs.append(f"hook record phase {r['phase']!r} (known: "
+                             f"{', '.join(HOOK_PHASES)})")
+            if not (len(r.get("order", "")) == 5 and r["order"].isdigit()):
+                probs.append(f"hook record order {r.get('order')!r} is not 5 digits")
+            want_hooks.append((r["phase"], r.get("order", "")))
+        elif "method" in r:
+            if not (len(r["method"]) == 2 and r["method"].isdigit()):
+                probs.append(f"decoder record method {r['method']!r} is not 2 digits")
+            want_decs.append(r["method"])
+
+    hooks, decs = [], []
+    for s in elf.sections:
+        if s.name.startswith(".daisypack.fn."):
+            parts = s.name.split(".", 5)       # '', daisypack, fn, ph, ord, name
+            if len(parts) != 6 or parts[3] not in HOOK_PHASES or \
+                    not (len(parts[4]) == 5 and parts[4].isdigit()):
+                probs.append(f"hook section {s.name} is not "
+                             f".daisypack.fn.<phase>.<order5>.<name>")
+                continue
+            if parts[5] != name:
+                probs.append(f"hook section {s.name} names component "
+                             f"{parts[5]!r}, not {name!r}")
+            if s.size != 4:
+                probs.append(f"hook section {s.name} is {s.size} B, not one "
+                             f"function pointer")
+            hooks.append(Hook(parts[3], parts[4], s.index))
+        elif s.name.startswith(".daisypack.dec."):
+            key = s.name[len(".daisypack.dec."):]
+            if not (len(key) == 2 and key.isdigit()):
+                probs.append(f"decoder section {s.name} is not .daisypack.dec.<NN>")
+                continue
+            if s.size != 8:
+                probs.append(f"decoder section {s.name} is {s.size} B, not "
+                             f"{{method, fn}}")
+            elif struct.unpack_from("<I", elf.data, s.offset)[0] != int(key):
+                probs.append(f"decoder section {s.name} holds method "
+                             f"{struct.unpack_from('<I', elf.data, s.offset)[0]}")
+            decs.append(Decoder(int(key), s.index))
+        elif (s.flags & SHF_ALLOC and s.size and
+              (s.flags & SHF_WRITE or s.type == SHT_NOBITS)):
+            probs.append(f"writable section {s.name} ({s.size} B): a stub has "
+                         f"no .data or .bss")
+    if sorted(want_hooks) != sorted((h.phase, h.order) for h in hooks):
+        probs.append(f"hook records {sorted(want_hooks)} do not match the hook "
+                     f"sections {sorted((h.phase, h.order) for h in hooks)}")
+    if sorted(want_decs) != sorted(f"{d.method:02d}" for d in decs):
+        probs.append(f"decoder records {sorted(want_decs)} do not match the "
+                     f"decoder sections")
+
+    defs = {}
+    for sym in elf.symtab:
+        if sym.bind not in (STB_GLOBAL, STB_WEAK) or not sym.name:
+            continue
+        if sym.shndx == SHN_COMMON:
+            probs.append(f"COMMON symbol {sym.name}: a stub has no .bss")
+        elif sym.shndx == SHN_ABS:
+            probs.append(f"absolute global symbol {sym.name}")
+        elif sym.shndx != SHN_UNDEF and sym.shndx < 0xFF00:
+            defs[sym.name] = sym
+
+    relocs = {}
+    for rs in elf.sections:
+        if rs.type == SHT_RELA:
+            probs.append(f"RELA section {rs.name}: ARM objects use REL")
+            continue
+        if rs.type != SHT_REL or rs.info >= len(elf.sections):
+            continue
+        tsec = elf.sections[rs.info]
+        lst = relocs.setdefault(rs.info, [])
+        for k in range(rs.size // 8):
+            off, info = _unpack("<II", elf.data, rs.offset + 8 * k, "reloc")
+            rtype, sidx = info & 0xFF, info >> 8
+            if rtype in (R_ARM_NONE, R_ARM_V4BX):
+                continue
+            if sidx >= len(elf.symtab):
+                probs.append(f"{tsec.name}: relocation against symbol {sidx}, "
+                             f"past the symbol table")
+                continue
+            if tsec.flags & SHF_ALLOC and rtype not in LINK_RELOCS:
+                sym = elf.symtab[sidx]
+                sname = (sym.name if sym.type != STT_SECTION else
+                         elf.sections[sym.shndx].name if sym.shndx < len(elf.sections)
+                         else "?")
+                probs.append(f"{tsec.name}+{off:#x}: {_reloc_name(rtype)} against "
+                             f"{sname or '?'} is not a relocation the stub "
+                             f"linker supports")
+            lst.append((off, rtype, sidx))
+    return Component(name, member, elf, meta, hooks, decs, defs, relocs, probs)
+
+
+@dataclass
+class Library:
+    path: Path
+    comps: dict       # component name -> Component, in archive order
+    definers: dict    # global symbol -> [component names]
+    problems: list    # (where, text): members that could not be read
+    crc: int          # CRC-32 of the archive file
+
+
+def load_library(path):
+    path = Path(path)
+    try:
+        raw = path.read_bytes()
+    except OSError as e:
+        raise DaisypackError(f"cannot read stub library {path}: {e.strerror or e}")
+    comps, problems = {}, []
+    for member, data in parse_archive(raw, str(path)):
+        if not data.startswith(b"\x7fELF"):
+            problems.append((member, "not an ELF object"))
+            continue
+        try:
+            c = parse_component(member, data, path.name)
+        except DaisypackError as e:
+            problems.append((member, str(e)))
+            continue
+        if c.name in comps:
+            problems.append((member, f"component name {c.name!r} is also "
+                                     f"{comps[c.name].member}'s"))
+            continue
+        comps[c.name] = c
+    definers = {}
+    for c in comps.values():
+        for s in c.defs:
+            definers.setdefault(s, []).append(c.name)
+    return Library(path, comps, definers, problems, zlib.crc32(raw))
+
+
+def _sym_label(c, sidx):
+    sym = c.elf.symtab[sidx]
+    if sym.type == STT_SECTION and sym.shndx < len(c.elf.sections):
+        return c.elf.sections[sym.shndx].name
+    return sym.name or "?"
+
+
+def _reloc_fn(c, sec):
+    """The (symbol index, addend word) of a hook or decoder section's function
+    pointer: the R_ARM_ABS32 at offset 0 (hook) or 4 (decoder)."""
+    at = 4 if c.elf.sections[sec].name.startswith(".daisypack.dec.") else 0
+    for off, t, sidx in c.relocs.get(sec, []):
+        if off == at and t == R_ARM_ABS32:
+            return sidx
+    return None
+
+
+# ---- check-library
+
+def check_library(lib):
+    """Static checks over a whole component library, with no configuration
+    linked: returns a list of error strings (empty: the library is sound).
+    The rules are the ones the linker relies on, so a collision is found when
+    the library is built, not when some user's composition first hits it."""
+    errs = [f"{m}: {t}" for m, t in lib.problems]
+    comps = lib.comps
+    for c in comps.values():
+        errs += [f"{c.name} ({c.member}): {p}" for p in c.problems]
+
+    # alternatives: every multiply defined symbol is declared by all definers;
+    # what a component provides it defines; at most one default per group
+    groups = {}
+    for c in comps.values():
+        prov, dflt = set(c.keys("provides")), set(c.keys("default"))
+        for s in sorted(prov - set(c.defs)):
+            errs.append(f"{c.name}: provides {s} but defines no such global symbol")
+        for s in sorted(dflt - prov):
+            errs.append(f"{c.name}: default {s} is not in its provides")
+        for s in prov:
+            groups.setdefault(s, []).append(c.name)
+    for s, who in sorted(lib.definers.items()):
+        if len(who) < 2:
+            continue
+        undeclared = [n for n in who if s not in comps[n].keys("provides")]
+        if undeclared:
+            errs.append(f"symbol {s} is defined by {', '.join(who)}, but "
+                        f"{', '.join(undeclared)} do{'es' if len(undeclared) == 1 else ''} "
+                        f"not declare it in provides (an undeclared multiple "
+                        f"definition)")
+    for s, who in sorted(groups.items()):
+        dflts = [n for n in who if s in comps[n].keys("default")]
+        if len(dflts) > 1:
+            errs.append(f"alternatives group {s} has {len(dflts)} defaults: "
+                        f"{', '.join(dflts)} (at most one)")
+
+    def alternatives(a, b):
+        return bool(set(comps[a].keys("provides")) & set(comps[b].keys("provides")))
+
+    # requires
+    for c in comps.values():
+        for r in c.keys("requires"):
+            if r not in comps:
+                errs.append(f"{c.name}: requires {r}, which is not in the library")
+
+    # hook order: a (phase, order) belongs to one component (or to
+    # alternatives of each other, which never share a stub)
+    slots = {}
+    for c in comps.values():
+        for h in c.hooks:
+            slots.setdefault((h.phase, h.order), set()).add(c.name)
+            if h.phase == "handoff" and h.order == HANDOFF_CACHE_ORDER and \
+                    c.role != ROLE_CACHE:
+                errs.append(f"{c.name}: hand-off order {HANDOFF_CACHE_ORDER} is "
+                            f"reserved for the cache maintenance (role="
+                            f"{ROLE_CACHE})")
+        if c.role == ROLE_CACHE and not any(
+                h.phase == "handoff" and h.order == HANDOFF_CACHE_ORDER
+                for h in c.hooks):
+            errs.append(f"{c.name}: role={ROLE_CACHE} but no hand-off hook at "
+                        f"{HANDOFF_CACHE_ORDER}")
+    for (ph, order), who in sorted(slots.items()):
+        who = sorted(who)
+        clash = [(a, b) for i, a in enumerate(who) for b in who[i + 1:]
+                 if not alternatives(a, b)]
+        if clash:
+            errs.append(f"{ph} order {order} is used by {', '.join(who)}: give "
+                        f"each its own order, so the sequence is stated, not "
+                        f"left to the component names")
+
+    # decoders: one component per method
+    meths = {}
+    for c in comps.values():
+        for d in c.decoders:
+            meths.setdefault(d.method, []).append(c.name)
+    for m, who in sorted(meths.items()):
+        if len(who) > 1:
+            errs.append(f"method {m} is decoded by {', '.join(who)} (one each)")
+        if m == METHOD_IN_PLACE:
+            errs.append(f"{who[0]}: method 0 (in place) is the core's")
+
+    # params: defined, 4-byte, read-only data
+    for c in comps.values():
+        for p in c.keys("params"):
+            sym = c.defs.get(p)
+            if sym is None:
+                errs.append(f"{c.name}: parameter {p} is not a global symbol it defines")
+                continue
+            sec = c.elf.sections[sym.shndx]
+            if not sec.name.startswith(".rodata") or sym.size != 4:
+                errs.append(f"{c.name}: parameter {p} must be a 4-byte const "
+                            f"in .rodata (is {sym.size} B in {sec.name})")
+    roles = [c.name for c in comps.values() if c.role == ROLE_DISPATCH]
+    if len(roles) > 1:
+        errs.append(f"several dispatch components: {', '.join(roles)}")
+    for n in ALWAYS_COMPONENTS:
+        if n not in comps:
+            errs.append(f"no component {n!r} (every stub has it)")
+    return errs
+
+
+def cmd_check_library(args):
+    lib = load_library(args.library)
+    errs = check_library(lib)
+    for e in errs:
+        print(f"{args.library}: error: {e}")
+    nh = sum(len(c.hooks) for c in lib.comps.values())
+    nd = sum(len(c.decoders) for c in lib.comps.values())
+    print(f"{args.library}: {len(lib.comps)} components, {nh} hooks, "
+          f"{nd} decoders: " + (f"{len(errs)} error{'s' if len(errs) != 1 else ''}"
+                                if errs else "OK"))
+    return 1 if errs else 0
+
+
+# ---- relocation field access (Thumb-2 encodings: ARM ARM, AAELF32 5.6)
+
+def _sx(v, bits):
+    v &= (1 << bits) - 1
+    return v - (1 << bits) if v >> (bits - 1) else v
+
+
+def _rel_get(buf, o, t):
+    """The addend a REL relocation of type `t` keeps in its field."""
+    if t in (R_ARM_ABS32, R_ARM_REL32):
+        return _sx(struct.unpack_from("<I", buf, o)[0], 32)
+    if t == R_ARM_THM_JUMP11:
+        return _sx((struct.unpack_from("<H", buf, o)[0] & 0x7FF) << 1, 12)
+    if t == R_ARM_THM_JUMP8:
+        return _sx((struct.unpack_from("<H", buf, o)[0] & 0xFF) << 1, 9)
+    hw1, hw2 = struct.unpack_from("<HH", buf, o)
+    s, j1, j2 = hw1 >> 10 & 1, hw2 >> 13 & 1, hw2 >> 11 & 1
+    if t in (R_ARM_THM_CALL, R_ARM_THM_JUMP24):
+        i1, i2 = ~(j1 ^ s) & 1, ~(j2 ^ s) & 1
+        return _sx(s << 24 | i1 << 23 | i2 << 22 | (hw1 & 0x3FF) << 12 |
+                   (hw2 & 0x7FF) << 1, 25)
+    if t == R_ARM_THM_JUMP19:
+        return _sx(s << 20 | j2 << 19 | j1 << 18 | (hw1 & 0x3F) << 12 |
+                   (hw2 & 0x7FF) << 1, 21)
+    if t in (R_ARM_THM_MOVW_ABS_NC, R_ARM_THM_MOVT_ABS):
+        return _sx((hw1 & 0xF) << 12 | (hw1 >> 10 & 1) << 11 |
+                   (hw2 >> 12 & 7) << 8 | (hw2 & 0xFF), 16)
+    raise DaisypackError(f"{_reloc_name(t)}: not a relocation the stub linker "
+                         f"supports")
+
+
+def _rel_put(buf, o, t, x):
+    """Write `x` into the field of relocation type `t`: the word (ABS32,
+    REL32), the branch offset from the instruction's PC+4 (Thumb branches),
+    or the 32-bit value whose low or high half a MOVW or MOVT takes."""
+    x &= 0xFFFFFFFF
+    if t in (R_ARM_ABS32, R_ARM_REL32):
+        struct.pack_into("<I", buf, o, x)
+        return
+    if t == R_ARM_THM_JUMP11:
+        hw = struct.unpack_from("<H", buf, o)[0]
+        struct.pack_into("<H", buf, o, hw & 0xF800 | x >> 1 & 0x7FF)
+        return
+    if t == R_ARM_THM_JUMP8:
+        hw = struct.unpack_from("<H", buf, o)[0]
+        struct.pack_into("<H", buf, o, hw & 0xFF00 | x >> 1 & 0xFF)
+        return
+    hw1, hw2 = struct.unpack_from("<HH", buf, o)
+    if t in (R_ARM_THM_CALL, R_ARM_THM_JUMP24):
+        s, i1, i2 = x >> 24 & 1, x >> 23 & 1, x >> 22 & 1
+        j1, j2 = ~i1 & 1 ^ s, ~i2 & 1 ^ s
+        hw1 = hw1 & 0xF800 | s << 10 | x >> 12 & 0x3FF
+        hw2 = hw2 & 0xD000 | j1 << 13 | j2 << 11 | x >> 1 & 0x7FF
+    elif t == R_ARM_THM_JUMP19:
+        s, j2, j1 = x >> 20 & 1, x >> 19 & 1, x >> 18 & 1
+        hw1 = hw1 & 0xFBC0 | s << 10 | x >> 12 & 0x3F
+        hw2 = hw2 & 0xD000 | j1 << 13 | j2 << 11 | x >> 1 & 0x7FF
+    elif t in (R_ARM_THM_MOVW_ABS_NC, R_ARM_THM_MOVT_ABS):
+        v = x & 0xFFFF if t == R_ARM_THM_MOVW_ABS_NC else x >> 16
+        hw1 = hw1 & 0xFBF0 | (v >> 11 & 1) << 10 | v >> 12
+        hw2 = hw2 & 0x8F00 | (v >> 8 & 7) << 12 | v & 0xFF
+    else:
+        raise DaisypackError(f"{_reloc_name(t)}: not a relocation the stub "
+                             f"linker supports")
+    struct.pack_into("<HH", buf, o, hw1, hw2)
+
+
+# ---- the link
+
+@dataclass
+class LinkOptions:
+    """The offline decisions; each can be switched off for comparison."""
+    glue: bool = True     # generated dispatch code, not table walks
+    prune: bool = True    # decoders only for the methods the rows use
+    pack: bool = True     # sections ordered to minimise alignment padding,
+                          # not in ld's input order
+    unsafe_no_cache_maintenance: bool = False
+
+    def describe(self):
+        return (f"dispatch={'generated' if self.glue else 'table'} "
+                f"decoders={'used' if self.prune else 'all'} "
+                f"layout={'packed' if self.pack else 'ld-order'}")
+
+
+@dataclass
+class StubRequest:
+    components: list = field(default_factory=list)   # the profile's list
+    add: list = field(default_factory=list)
+    remove: list = field(default_factory=list)
+    params: dict = field(default_factory=dict)       # name -> (value, source)
+    methods: set = None    # storage method ids the rows use; None: unknown
+    name: str = ""         # names the stub in its id (e.g. the profile)
+
+
+@dataclass
+class LinkedStub:
+    """What the linker did, for the report and the output's record."""
+    library: Path
+    options: LinkOptions
+    order: list            # selected component names, in link order
+    why: dict              # component -> why it is in
+    dropped: list          # (component, why) listed but left out
+    sizes: dict            # component (or GLUE, TABLES) -> bytes placed
+    hooks: dict            # phase -> [(function, component, order)]
+    decoders: list         # [(method, component, function)]
+    dispatch: dict         # phase -> how it is reached
+    params: list           # [(name, value, source, component)]
+    unsafe: list           # warnings that must be loud
+    stack_rule: str
+    versions: dict = field(default_factory=dict)  # component -> version
+    record: str = ""
+    relocs: list = field(default_factory=list)   # every applied relocation:
+                                                 # (offset, type, symbol name)
+    symbols: list = field(default_factory=list)  # (name, addr, size, type, bind)
+
+
+@dataclass(frozen=True)
+class _Tgt:
+    kind: str      # "sec": a section of a component; "sym": a linker symbol;
+                   # "abs": a scratch symbol (absolute 0, the packer binds it)
+    ref: object    # (component, section index) | symbol name
+    off: int       # offset in the section, Thumb bit removed
+    thumb: int     # 1: a Thumb function (interworking bit)
+    func: bool     # an STT_FUNC (so an even value means ARM state)
+    name: str
+
+
+@dataclass
+class _LPiece:
+    key: tuple     # (component, section index), or (GLUE, n)
+    comp: str
+    name: str
+    data: bytearray
+    align: int
+    relocs: list   # [(offset, type, _Tgt)]
+    addr: int = 0
+
+
+class _Linker:
+    def __init__(self, lib, req, opts):
+        self.lib, self.req, self.opts = lib, req, opts
+        self.comps = lib.comps
+        self.sel = {}           # name -> why, in selection order
+        self.dropped = []
+        self.removed = set(req.remove)
+        self.seen = set()       # (component, section) reached
+        self.work = []
+        self.targets = {}       # (component, section) -> [(off, type, _Tgt)]
+        if opts.glue:
+            self.synth = set(DISPATCH_SYMBOLS.values()) | {"daisypack_end"}
+            self.forbidden = set(TABLE_SYMBOLS.values())
+        else:
+            self.synth = set(TABLE_SYMBOLS.values()) | {"daisypack_end"}
+            self.forbidden = set()
+
+    # -- selection
+    def want(self, name, why):
+        if name in self.sel:
+            return
+        c = self.comps.get(name)
+        if c is None:
+            near = ", ".join(sorted(self.comps))
+            raise DaisypackError(f"stub component {name!r} ({why}) is not in "
+                                 f"{self.lib.path.name} (it has: {near})")
+        if name in self.removed:
+            raise DaisypackError(f"stub component {name} was removed, but it is "
+                                 f"{why}")
+        if self.opts.glue and c.role == ROLE_DISPATCH:
+            self.dropped.append((name, "replaced by the generated dispatch"))
+            return
+        if c.problems:
+            raise DaisypackError(
+                f"stub component {name} ({c.member}): {c.problems[0]}"
+                + (f" (and {len(c.problems) - 1} more)" if len(c.problems) > 1 else "")
+                + f"; run daisypack check-library {self.lib.path}")
+        for s in c.defs:
+            for o in self.sel:
+                if s in self.comps[o].defs:
+                    alt = s in c.keys("provides")
+                    raise DaisypackError(
+                        f"stub components {o} ({self.sel[o]}) and {name} ({why}) "
+                        f"both define {s}" + (": they are alternatives, choose "
+                                              "one" if alt else ""))
+        self.sel[name] = why
+        for h in c.hooks:
+            self.mark(name, h.sec)
+        for d in c.decoders:
+            self.mark(name, d.sec)
+        for r in c.keys("requires"):
+            self.want(r, f"required by {name}")
+
+    def mark(self, cn, si):
+        if (cn, si) not in self.seen:
+            self.seen.add((cn, si))
+            self.work.append((cn, si))
+
+    def resolve_global(self, s, by, where):
+        for o in self.sel:
+            sym = self.comps[o].defs.get(s)
+            if sym is not None:
+                return self._sec_tgt(o, sym)
+        if s in self.forbidden:
+            raise DaisypackError(f"{where}: refers to {s}, a table that only a "
+                                 f"table-dispatch stub has (--stub-table)")
+        if s in self.synth:
+            return _Tgt("sym", s, 0, 0, False, s)
+        if s in SCRATCH_SYMBOLS:
+            return _Tgt("abs", s, 0, 0, False, s)
+        every = [n for n in self.lib.definers.get(s, [])
+                 if not (self.opts.glue and self.comps[n].role == ROLE_DISPATCH)]
+        cands = [n for n in every if n not in self.removed]
+        if not cands:
+            if every:
+                raise DaisypackError(f"{where}: needs {s}, but its definer "
+                                     f"{', '.join(every)} was removed")
+            raise DaisypackError(f"{where}: undefined symbol {s} (no component "
+                                 f"of {self.lib.path.name} defines it)")
+        if len(cands) == 1:
+            self.want(cands[0], f"needed by {by} for {s}" +
+                      (" (the other definers were removed)"
+                       if len(every) > 1 else ""))
+        else:
+            dflt = [n for n in cands if s in self.comps[n].keys("default")]
+            if len(dflt) != 1:
+                raise DaisypackError(
+                    f"{s}, needed by {by}, has several providers: "
+                    f"{', '.join(cands)}, and no default; choose one "
+                    f"(--stub-add, or the profile's components)")
+            self.want(dflt[0], f"default for {s} (needed by {by})")
+        return self.resolve_global(s, by, where)
+
+    def _sec_tgt(self, cn, sym):
+        func = sym.type == STT_FUNC
+        thumb = sym.value & 1 if func else 0
+        c = self.comps[cn]
+        nm = c.elf.sections[sym.shndx].name if sym.type == STT_SECTION else sym.name
+        return _Tgt("sec", (cn, sym.shndx), sym.value & ~1 if func else sym.value,
+                    thumb, func, nm)
+
+    def target(self, cn, sidx, where):
+        c = self.comps[cn]
+        sym = c.elf.symtab[sidx]
+        if sym.shndx == SHN_UNDEF:
+            if not sym.name:
+                raise DaisypackError(f"{where}: relocation against the null symbol")
+            return self.resolve_global(sym.name, cn, where)
+        if sym.shndx >= 0xFF00:
+            raise DaisypackError(f"{where}: relocation against {sym.name or '?'}, "
+                                 f"an absolute or common symbol; only the "
+                                 f"scratch symbols (left undefined) may be absolute")
+        return self._sec_tgt(cn, sym)
+
+    def close(self):
+        while self.work:
+            cn, si = self.work.pop()
+            c = self.comps[cn]
+            lst = []
+            for off, t, sidx in c.relocs.get(si, []):
+                where = (f"{cn}: {c.elf.sections[si].name}+{off:#x} "
+                         f"({_reloc_name(t)} against {_sym_label(c, sidx)})")
+                tg = self.target(cn, sidx, where)
+                if tg.kind == "sec":
+                    self.mark(*tg.ref)
+                lst.append((off, t, tg))
+            self.targets[(cn, si)] = lst
+
+    def select(self):
+        for n in ALWAYS_COMPONENTS:
+            if n in self.removed:
+                raise DaisypackError(f"stub component {n} cannot be removed "
+                                     f"(every stub has it)")
+            self.want(n, "always")
+        for n in self.removed:
+            if n not in self.comps:
+                raise DaisypackError(f"--stub-remove {n}: no such component in "
+                                     f"{self.lib.path.name}")
+        for n in self.req.components:
+            if n in self.removed:
+                self.dropped.append((n, "removed"))
+                continue
+            if self.unused_decoder(n):
+                continue
+            self.want(n, "profile")
+        for n in self.req.add:
+            self.want(n, "added")
+        head = self.comps["head"]
+        hs = [s.index for s in head.elf.sections if s.name == ".daisypack.head"]
+        if len(hs) != 1:
+            raise DaisypackError("component head has no .daisypack.head section")
+        self.mark("head", hs[0])
+        self.close()
+        self.pick_decoders()
+        self.close()
+        # the cache maintenance: leaving it out takes an explicit flag
+        lib_cache = [c.name for c in self.comps.values() if c.role == ROLE_CACHE]
+        have = [n for n in self.sel if self.comps[n].role == ROLE_CACHE]
+        self.unsafe = []
+        if lib_cache and not have:
+            if not self.opts.unsafe_no_cache_maintenance:
+                raise DaisypackError(
+                    f"this stub has no hand-off cache maintenance "
+                    f"({', '.join(lib_cache)} is not in it); the app could run "
+                    f"from stale cache lines. Pass --unsafe-no-cache-maintenance "
+                    f"only for a negative-control test")
+            self.unsafe.append(
+                f"NO CACHE MAINTENANCE at the hand-off (--unsafe-no-cache-"
+                f"maintenance): {', '.join(lib_cache)} left out; loaded bytes "
+                f"may sit dirty in the D-cache when the app starts")
+        for n in self.sel:
+            for h in self.comps[n].hooks:
+                if h.phase == "handoff" and h.order == HANDOFF_CACHE_ORDER and \
+                        self.comps[n].role != ROLE_CACHE:
+                    raise DaisypackError(f"{n}: hand-off order {h.order} is "
+                                         f"reserved for the cache maintenance")
+
+    def unused_decoder(self, n):
+        """Decoder pruning: a listed component that is only decoders (no
+        hooks), none of them for a method the rows use, is left out. Its
+        helpers go with it, unless something else still calls them."""
+        c = self.comps.get(n)
+        if not (self.opts.prune and self.req.methods is not None and c and
+                c.decoders and not c.hooks):
+            return False
+        if any(d.method in self.req.methods for d in c.decoders):
+            return False
+        ms = ", ".join(_METHOD_NAMES.get(d.method, str(d.method)) for d in c.decoders)
+        self.dropped.append((n, f"decoder for {ms}, which no row uses"))
+        return True
+
+    def pick_decoders(self):
+        by_method = {}
+        for c in self.comps.values():
+            for d in c.decoders:
+                by_method.setdefault(d.method, []).append(c.name)
+        if self.opts.prune and self.req.methods is not None:
+            need = sorted(m for m in self.req.methods if m != METHOD_IN_PLACE)
+            why = "decoder for method {m} ({name}), which the rows use"
+        else:
+            need = sorted(by_method)
+            why = "decoder for method {m} ({name}); all decoders"
+        have = {d.method for n in self.sel for d in self.comps[n].decoders}
+        for m in need:
+            if m in have:
+                continue
+            cands = [n for n in by_method.get(m, []) if n not in self.removed]
+            mname = _METHOD_NAMES.get(m, f"method {m}")
+            if not cands:
+                gone = [n for n in by_method.get(m, []) if n in self.removed]
+                if gone:
+                    raise DaisypackError(f"the rows use {mname}, but its decoder "
+                                         f"{gone[0]} was removed")
+                if self.req.methods is not None and m in self.req.methods:
+                    raise DaisypackError(f"the rows use {mname}, but no "
+                                         f"component of {self.lib.path.name} "
+                                         f"decodes it")
+                continue
+            if len(cands) > 1:
+                raise DaisypackError(f"{mname} has several decoders: "
+                                     f"{', '.join(cands)}; add one")
+            self.want(cands[0], why.format(m=m, name=mname))
+
+    # -- layout
+    def piece(self, cn, si):
+        c = self.comps[cn]
+        s = c.elf.sections[si]
+        if s.type == SHT_NOBITS:
+            raise DaisypackError(f"{cn}: {s.name} has no contents (a stub has "
+                                 f"no .bss)")
+        return _LPiece((cn, si), cn, s.name, bytearray(c.elf.section_bytes(s)),
+                       s.addralign, self.targets.get((cn, si), []))
+
+    def hook_target(self, cn, sec):
+        sidx = _reloc_fn(self.comps[cn], sec)
+        if sidx is None:
+            raise DaisypackError(f"{cn}: {self.comps[cn].elf.sections[sec].name} "
+                                 f"has no function-pointer relocation")
+        tg = next(t for o, ty, t in self.targets[(cn, sec)]
+                  if ty == R_ARM_ABS32 and o == (4 if self.comps[cn].elf.sections[sec].name.startswith(".daisypack.dec.") else 0))
+        if not tg.thumb:
+            raise DaisypackError(f"{cn}: the function of "
+                                 f"{self.comps[cn].elf.sections[sec].name} is not "
+                                 f"a Thumb function")
+        return tg
+
+    def phase_hooks(self):
+        rank = {n: i for i, n in enumerate(self.sel)}
+        out = {}
+        for ph in HOOK_PHASES:
+            lst = []
+            for n in self.sel:
+                c = self.comps[n]
+                for h in c.hooks:
+                    if h.phase == ph:
+                        lst.append((c.elf.sections[h.sec].name, rank[n], h.sec,
+                                    n, h))
+            lst.sort(key=lambda x: (x[0].encode(), x[1], x[2]))
+            out[ph] = [(n, h, self.hook_target(n, h.sec)) for _nm, _r, _s, n, h in lst]
+        decs = []
+        for n in self.sel:
+            c = self.comps[n]
+            for d in c.decoders:
+                decs.append((c.elf.sections[d.sec].name.encode(), rank[n], d.sec,
+                             n, d))
+        decs.sort(key=lambda x: (x[0], x[1], x[2]))
+        out["decoders"] = [(n, d, self.hook_target(n, d.sec))
+                           for _nm, _r, _s, n, d in decs]
+        return out
+
+    def link(self):
+        self.select()
+        hooks = self.phase_hooks()
+        comps, opts = self.comps, self.opts
+        laid = {}        # (comp, sec) -> _LPiece
+        heads, texts = [], []
+        for n in self.sel:
+            c = comps[n]
+            for s in c.elf.sections:
+                if s.name == ".daisypack.head":
+                    heads.append(self.piece(n, s.index))
+        for kind in (".text", ".rodata"):
+            for n in self.sel:
+                c = comps[n]
+                for s in c.elf.sections:
+                    if (n, s.index) in self.seen and s.name.startswith(kind) \
+                            and s.size:
+                        texts.append(self.piece(n, s.index))
+        for (n, si) in sorted(self.seen, key=lambda k: (list(self.sel).index(k[0]), k[1])):
+            s = comps[n].elf.sections[si]
+            if s.flags & SHF_ALLOC and s.size and not (
+                    s.name == ".daisypack.head" or s.name.startswith(".text")
+                    or s.name.startswith(".rodata")
+                    or s.name.startswith(".daisypack.fn.")
+                    or s.name.startswith(".daisypack.dec.")):
+                raise DaisypackError(f"{n}: section {s.name} is referenced but "
+                                     f"the stub layout places only .text*, "
+                                     f".rodata* and the hook and decoder sections")
+
+        glue_pieces, labels, aliases, dispatch = [], {}, {}, {}
+        tables = []
+        if opts.glue:
+            glue_pieces, labels, aliases, dispatch = self.gen_glue(hooks)
+        else:
+            for ph in HOOK_PHASES + ("decoders",):
+                tables.append(("label", TABLE_SYMBOLS[ph]))
+                for n, h, _tg in hooks[ph]:
+                    tables.append(("piece", self.piece(n, h.sec)))
+                tables.append(("zero", 4))
+                dispatch[ph] = f"table {TABLE_SYMBOLS[ph]} ({len(hooks[ph])})"
+
+        if opts.pack:
+            body = _pack_order(texts + glue_pieces, 4 + sum(len(p.data) for p in heads))
+        else:
+            ntext = sum(1 for p in texts if p.name.startswith(".text"))
+            body = texts[:ntext] + glue_pieces + texts[ntext:]
+        items = [("piece", p) for p in heads] + [("piece", p) for p in body]
+        items += [("align", 4)] + tables + [("align", 4), ("label", "daisypack_end")]
+
+        # assign addresses
+        addr, symaddr, placed = 0, {}, []
+        pieces = []
+        for kind, v in items:
+            if kind == "piece":
+                addr = align(addr, max(v.align, 1))
+                v.addr = addr
+                addr += len(v.data)
+                laid[v.key] = v
+                pieces.append(v)
+            elif kind == "align":
+                addr = align(addr, v)
+            elif kind == "zero":
+                pieces.append(_LPiece(("zero", addr), TABLES, "", bytearray(v), 1, [], addr))
+                addr += v
+            elif kind == "label":
+                symaddr[v] = addr
+        size = addr
+        for name, (key, off, thumb) in labels.items():
+            symaddr[name] = laid[key].addr + off | thumb
+
+        def addr_of(tg, where):
+            if tg.kind == "abs":
+                return 0
+            if tg.kind == "sym":
+                if tg.ref in aliases:
+                    return addr_of(aliases[tg.ref], where)
+                if tg.ref not in symaddr:
+                    raise DaisypackError(f"{where}: {tg.ref} is not defined")
+                return symaddr[tg.ref]
+            p = laid.get(tg.ref)
+            if p is None:
+                raise DaisypackError(f"{where}: refers to {tg.name}, whose "
+                                     f"section was not placed")
+            return p.addr + tg.off | tg.thumb
+
+        img = bytearray(size)
+        for p in pieces:
+            img[p.addr:p.addr + len(p.data)] = p.data
+        relocs, counts, applied = [], {}, []
+        for p in pieces:
+            for off, t, tg in p.relocs:
+                P = p.addr + off
+                where = f"{p.comp}: {p.name}+{off:#x} ({_reloc_name(t)} against {tg.name})"
+                S = addr_of(tg, where)
+                A = _rel_get(img, P, t)
+                if t == R_ARM_ABS32:
+                    x = S + A
+                elif t == R_ARM_REL32:
+                    if tg.kind == "abs":
+                        raise DaisypackError(f"{where}: place-relative to a "
+                                             f"scratch symbol")
+                    x = S + A - P
+                elif t in (R_ARM_THM_MOVW_ABS_NC, R_ARM_THM_MOVT_ABS):
+                    x = S + A
+                else:
+                    if tg.kind == "abs":
+                        raise DaisypackError(f"{where}: branch to a scratch symbol")
+                    if tg.func and not S & 1 and tg.kind == "sec":
+                        raise DaisypackError(f"{where}: branch to an ARM-state "
+                                             f"function (a stub is Thumb only)")
+                    x = (S & ~1) + A - P
+                    r = _THUMB_BRANCH[t]
+                    if not -r <= x < r:
+                        raise DaisypackError(f"{where}: branch offset {x} out "
+                                             f"of range")
+                    if t == R_ARM_THM_CALL:
+                        hw2 = struct.unpack_from("<H", img, P + 2)[0]
+                        if not hw2 & 0x1000:     # BLX to a Thumb function: BL
+                            struct.pack_into("<H", img, P + 2, hw2 | 0x1000)
+                _rel_put(img, P, t, x)
+                name = _reloc_name(t)
+                counts[name] = counts.get(name, 0) + 1
+                applied.append((P, t, tg.name if tg.kind != "sec" else tg.name))
+                if t == R_ARM_ABS32 or t in (R_ARM_THM_MOVW_ABS_NC,
+                                             R_ARM_THM_MOVT_ABS):
+                    sc = tg.ref if tg.kind == "abs" else ""
+                    relocs.append(Reloc(P, t, tg.name, sc, (S + A) & 0xFFFFFFFF))
+        return self.finish(img, size, pieces, laid, symaddr, aliases, hooks,
+                           dispatch, relocs, counts, applied, addr_of)
+
+    def gen_glue(self, hooks):
+        """The dispatch functions as straight-line Thumb code. A phase with
+        no hooks binds to the `movs r0, #0; bx lr` at the end of dp_decode; a
+        phase with one hook binds straight to it (the core's BL lands on the
+        hook); a phase with more is push, a BL per hook (an entry hook's
+        nonzero return skips the rest: cbnz), pop."""
+        pieces, labels, aliases, dispatch = [], {}, {}, {}
+
+        def h16(*v):
+            return b"".join(struct.pack("<H", x) for x in v)
+
+        # dp_decode(row r0, work r1): tail-calls the decoder with r0, r1 intact
+        code, rel = bytearray(h16(0x7C02)), []        # ldrb r2, [r0, #16]
+        meths = []
+        for n, d, tg in hooks["decoders"]:
+            if not 0 < d.method < 256:
+                raise DaisypackError(f"{n}: method {d.method} cannot be dispatched")
+            code += h16(0x2A00 | d.method)            # cmp r2, #m
+            rel.append((len(code), R_ARM_THM_JUMP19, tg))
+            code += h16(0xF000, 0x8000)               # beq.w decoder
+            _rel_put(code, len(code) - 4, R_ARM_THM_JUMP19, -4)
+            meths.append(f"{d.method}->{tg.name}")
+        code += h16(0x2000 | METHOD_FAIL_REASON, 0xB902)  # movs r0, #6; cbnz r2, 1f
+        ret0 = len(code)
+        code += h16(0x2000, 0x4770)                   # movs r0, #0; 1: bx lr
+        key = (GLUE, 0)
+        pieces.append(_LPiece(key, GLUE, "dp_decode", code, 2, rel))
+        labels["dp_decode"] = (key, 0, 1)
+        labels["dp_ret0"] = (key, ret0, 1)
+        dispatch["decoders"] = ("generated: " + ", ".join(meths) if meths else
+                                "generated: method 0 only")
+        for k, ph in enumerate(HOOK_PHASES, 1):
+            sym = DISPATCH_SYMBOLS[ph]
+            hs = hooks[ph]
+            if not hs:
+                aliases[sym] = _Tgt("sym", "dp_ret0", 0, 1, True, "dp_ret0")
+                dispatch[ph] = "no hooks: bound to dp_decode's return 0"
+                continue
+            if len(hs) == 1:
+                aliases[sym] = hs[0][2]
+                dispatch[ph] = f"bound to {hs[0][2].name} (one hook)"
+                continue
+            code, rel = bytearray(h16(0xB508)), []    # push {r3, lr}
+            branches = []
+            for i, (n, h, tg) in enumerate(hs):
+                rel.append((len(code), R_ARM_THM_CALL, tg))
+                code += h16(0xF000, 0xD000)           # bl hook
+                _rel_put(code, len(code) - 4, R_ARM_THM_CALL, -4)
+                if ph == "entry" and i < len(hs) - 1:
+                    branches.append(len(code))
+                    code += h16(0xB900)               # cbnz r0, out
+            out = len(code)
+            code += h16(0xBD08)                       # out: pop {r3, pc}
+            for b in branches:
+                off = out - (b + 4)
+                if not 0 <= off <= 126:
+                    raise DaisypackError(f"too many {ph} hooks for the generated "
+                                         f"dispatch; use --stub-table")
+                struct.pack_into("<H", code, b, 0xB900 | (off >> 6 & 1) << 9 |
+                                 (off >> 1 & 0x1F) << 3)
+            key = (GLUE, k)
+            pieces.append(_LPiece(key, GLUE, sym, code, 2, rel))
+            labels[sym] = (key, 0, 1)
+            dispatch[ph] = "generated: " + ", ".join(t.name for _n, _h, t in hs)
+        return pieces, labels, aliases, dispatch
+
+    def finish(self, img, size, pieces, laid, symaddr, aliases, hooks, dispatch,
+               relocs, counts, applied, addr_of):
+        comps, opts, req = self.comps, self.opts, self.req
+        # parameters
+        plist = []
+        owner = {}
+        for n in self.sel:
+            for p in comps[n].keys("params"):
+                owner[p] = n
+        for p, (v, src) in req.params.items():
+            if p not in owner:
+                elsewhere = [c.name for c in comps.values() if p in c.keys("params")]
+                if elsewhere:
+                    raise DaisypackError(f"stub parameter {p} ({src}) belongs to "
+                                         f"{elsewhere[0]}, which is not in this "
+                                         f"stub")
+                have = ", ".join(sorted(owner)) or "none"
+                raise DaisypackError(f"unknown stub parameter {p} ({src}); this "
+                                     f"stub's parameters: {have}")
+            if not (_is_int(v) and 0 <= v <= 0xFFFFFFFF):
+                raise DaisypackError(f"stub parameter {p} ({src}): {v!r} is not "
+                                     f"a 32-bit unsigned integer")
+        for p in sorted(owner, key=lambda p: (list(self.sel).index(owner[p]), p)):
+            n = owner[p]
+            sym = comps[n].defs.get(p)
+            piece = laid.get((n, sym.shndx)) if sym else None
+            if piece is None:
+                if p in req.params:
+                    raise DaisypackError(f"stub parameter {p} of {n} is not used "
+                                         f"by the linked code (its section was "
+                                         f"dropped), so setting it has no effect")
+                continue
+            at = piece.addr + sym.value
+            if p in req.params:
+                v, src = req.params[p]
+                struct.pack_into("<I", img, at, v)
+            else:
+                v, src = struct.unpack_from("<I", img, at)[0], "default"
+            plist.append((p, v, src, n))
+
+        # contract checks: head first, entry at 0, end aligned
+        head = comps["head"]
+        ent = head.defs.get("daisypack_entry")
+        if ent is None or laid.get(("head", ent.shndx)) is None or \
+                laid[("head", ent.shndx)].addr + (ent.value & ~1) != 0 or \
+                not ent.value & 1:
+            raise DaisypackError("head: daisypack_entry must be the Thumb "
+                                 "function at offset 0")
+        _check_head("linked stub", img)
+
+        # sizes
+        sizes = {}
+        for p in pieces:
+            sizes[p.comp] = sizes.get(p.comp, 0) + len(p.data)
+
+        # info: methods, stack, work, id
+        decs = [(d.method, n, tg.name) for n, d, tg in hooks["decoders"]]
+        methods = {METHOD_IN_PLACE} | {m for m, _n, _f in decs}
+        work = [0] * 8
+        for m, n, _f in decs:
+            if m < 8:
+                work[m] = comps[n].num("work")
+        core = comps["core"].num("stack")
+        if opts.glue:
+            frame = 8 if any(p.comp == GLUE and p.name != "dp_decode"
+                             for p in pieces) else 0
+            fwhy = "generated dispatch " + ("8 (push {r3, lr})" if frame else
+                                            "0 (direct or tail calls)")
+        else:
+            dn = next((n for n in self.sel if comps[n].role == ROLE_DISPATCH), None)
+            frame = comps[dn].num("stack") if dn else 0
+            fwhy = f"{dn} {frame}"
+        others = [(comps[n].num("stack"), n) for n in self.sel
+                  if n not in ALWAYS_COMPONENTS and comps[n].role != ROLE_DISPATCH]
+        deep, dname = max(others) if others else (0, "none")
+        stack = align(core + frame + deep + EXC_FRAME, 8)
+        rule = (f"core {core} + {fwhy} + deepest component {deep} ({dname}) + "
+                f"exception frame {EXC_FRAME}, rounded up to 8 = {stack}")
+        comp_text = ";".join(f"{n}@{comps[n].version}" for n in self.sel)
+        ptext = ";".join(f"{p}={v}" for p, v, _s, _n in plist)
+        # the id names the composition: a name (the profile's), and a digest
+        # of the components, their versions, the parameters and the options;
+        # the whole composition is in the output's .daisypack.stub record
+        digest = zlib.crc32(f"{comp_text}|{ptext}|{opts.describe()}".encode())
+        ident = f"{(req.name or self.lib.path.stem)[:22]}:{digest:08x}"
+        bits = 0
+        for m in methods:
+            bits |= 1 << m
+        sinfo = StubSelfInfo(STUB_ABI, methods, stack, work, ident)
+
+        hook_list = {ph: [(tg.name, n, h.order) for n, h, tg in hooks[ph]]
+                     for ph in HOOK_PHASES}
+        syms = []
+        for n in self.sel:
+            c = comps[n]
+            for sym in c.elf.symtab:
+                if not sym.name or sym.type in (STT_SECTION, STT_FILE) or \
+                        sym.shndx in (SHN_UNDEF, SHN_ABS) or sym.shndx >= 0xFF00:
+                    continue
+                p = laid.get((n, sym.shndx))
+                if p is not None:
+                    syms.append((sym.name, p.addr + sym.value, sym.size, sym.type,
+                                 sym.bind))
+        for nm, a in symaddr.items():
+            syms.append((nm, a, 0, STT_FUNC if a & 1 else STT_NOTYPE, STB_GLOBAL))
+        for nm, tg in aliases.items():
+            a = addr_of(tg, nm)
+            syms.append((nm, a, 0, STT_FUNC, STB_GLOBAL))
+        for nm in SCRATCH_SYMBOLS:
+            syms.append((nm, 0, 0, STT_NOTYPE, STB_GLOBAL))
+        link = LinkedStub(self.lib.path, opts, list(self.sel), dict(self.sel),
+                          self.dropped, sizes, hook_list, decs, dispatch, plist,
+                          self.unsafe, rule,
+                          versions={n: comps[n].version for n in self.sel},
+                          relocs=applied, symbols=syms)
+        link.record = _stub_record(self.lib, link, sinfo, size)
+        st = StubInfo(self.lib.path, True, size, 0, [], bytes(img), size, sinfo,
+                      relocs, counts,
+                      max([8] + [p.align for p in pieces]), link)
+        for nm, a, _sz, ty, bind in sorted(syms, key=lambda s: s[4] == STB_LOCAL):
+            st.symbols.setdefault(nm, a)
+        return st
+
+
+def _pack_order(pieces, start):
+    """Order sections to waste the least alignment padding: at each step the
+    piece needing the least padding at the current address, preferring one
+    that leaves the address 4-aligned, then the larger alignment, then the
+    input order (so the result is deterministic)."""
+    left = list(pieces)
+    out = []
+    addr = start
+    while left:
+        best = None
+        for i, p in enumerate(left):
+            a = max(p.align, 1)
+            pad = (-addr) % a
+            end = addr + pad + len(p.data)
+            key = (pad, end % 4 != 0, -a, i)
+            if best is None or key < best[0]:
+                best = (key, i)
+        p = left.pop(best[1])
+        addr = align(addr, max(p.align, 1)) + len(p.data)
+        out.append(p)
+    return out
+
+
+def _stub_record(lib, link, info, size):
+    """The key=value text the output ELF carries in .daisypack.stub."""
+    lines = ["daisypack-stub-record=1",
+             f"library={lib.path.name}",
+             f"library_crc32=0x{lib.crc:08X}",
+             f"id={info.id}",
+             f"options={link.options.describe()}",
+             f"size={size}",
+             f"stack={info.stack}",
+             f"methods={','.join(str(m) for m in sorted(info.methods))}"]
+    for n in link.order:
+        lines.append(f"component={n} version={lib.comps[n].version} "
+                     f"size={link.sizes.get(n, 0)} why={link.why[n]}")
+    for n, why in link.dropped:
+        lines.append(f"dropped={n} why={why}")
+    for k in (GLUE, TABLES):
+        if link.sizes.get(k):
+            lines.append(f"{'generated' if k == GLUE else 'tables'}_size={link.sizes[k]}")
+    for ph in HOOK_PHASES:
+        lines.append(f"hooks.{ph}=" + ",".join(f"{f}({n} {o})"
+                                                for f, n, o in link.hooks[ph]))
+        lines.append(f"dispatch.{ph}={link.dispatch[ph]}")
+    lines.append("decoders=" + ",".join(f"{m}:{f}({n})" for m, n, f in link.decoders))
+    lines.append(f"dispatch.decoders={link.dispatch['decoders']}")
+    for p, v, src, n in link.params:
+        lines.append(f"param.{p}=0x{v:X} ({v}) source={src} component={n}")
+    for u in link.unsafe:
+        lines.append(f"unsafe={u}")
+    return "\n".join(lines) + "\n"
+
+
+def link_stub(lib, req, opts=None):
+    """Link a stub from `lib` (a Library) as `req` asks: a StubInfo with
+    .linked (a LinkedStub) and .symbols set."""
+    return _Linker(lib, req, opts or LinkOptions()).link()
+
+
+def write_stub_elf(path, st):
+    """Write a linked stub as a stub ELF (one PT_LOAD at 0, .text with its
+    REL relocations, .daisypack.info, .daisypack.stub and a symbol table), so
+    read_stub(), pack --stub and daisypack info take it like an ld-built one."""
+    link = st.linked
+    info = st.info
+    bits = 0
+    for m in info.methods:
+        bits |= 1 << m
+    info_blob = struct.pack(INFO_FMT, INFO_MAGIC, STUB_ABI, INFO_SIZE, bits,
+                            info.stack, *info.work, info.id.encode()[:32])
+    shstr = bytearray(b"\0")
+
+    def sname(s):
+        o = len(shstr)
+        shstr.extend(s.encode() + b"\0")
+        return o
+    strtab = bytearray(b"\0")
+
+    def stname(s):
+        o = len(strtab)
+        strtab.extend(s.encode() + b"\0")
+        return o
+    # symbols: null, .text section, locals, then globals
+    syms = [struct.pack("<IIIBBH", 0, 0, 0, 0, 0, 0),
+            struct.pack("<IIIBBH", 0, 0, 0, STT_SECTION, 0, 1)]
+    loc = [s for s in link.symbols if s[4] == STB_LOCAL]
+    glo = [s for s in link.symbols if s[4] != STB_LOCAL]
+    index = {}
+    for nm, a, sz, ty, bind in loc + glo:
+        shn = SHN_ABS if nm in SCRATCH_SYMBOLS else 1
+        index.setdefault(nm, len(syms))
+        syms.append(struct.pack("<IIIBBH", stname(nm), a, sz,
+                                (bind << 4) | ty, 0, shn))
+    rel = bytearray()
+    for off, t, nm in link.relocs:
+        sidx = index[nm] if nm in SCRATCH_SYMBOLS else 1
+        rel += struct.pack("<II", off, sidx << 8 | t)
+    secs = [(".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 0, st.image, 0, 0, st.align, 0),
+            (".rel.text", SHT_REL, 0, 0, bytes(rel), 5, 1, 4, 8),
+            (".daisypack.info", SHT_PROGBITS, 0, 0, info_blob, 0, 0, 4, 0),
+            (STUB_RECORD_SECTION, SHT_PROGBITS, 0, 0, link.record.encode(), 0, 0, 1, 0),
+            (".symtab", SHT_SYMTAB, 0, 0, b"".join(syms), 6, 2 + len(loc), 4, 16),
+            (".strtab", 3, 0, 0, bytes(strtab), 0, 0, 1, 0)]
+    out = bytearray(52 + 32)
+    hdrs = [bytes(40)]
+    text_off = 0
+    for nm, ty, fl, addr, data, link_, inf, al, es in secs:
+        pos = align(len(out), max(al, 1))
+        out += bytes(pos - len(out))
+        if nm == ".text":
+            text_off = pos
+        out += data
+        hdrs.append(struct.pack("<10I", sname(nm), ty, fl, addr, pos, len(data),
+                                link_, inf, al, es))
+    shst_name = sname(".shstrtab")
+    pos = len(out)
+    out += shstr
+    hdrs.append(struct.pack("<10I", shst_name, 3, 0, 0, pos, len(shstr), 0, 0, 1, 0))
+    shoff = align(len(out), 4)
+    out += bytes(shoff - len(out))
+    out += b"".join(hdrs)
+    ehdr = (b"\x7fELF\x01\x01\x01" + bytes(9) +
+            struct.pack("<HHIIIIIHHHHHH", 2, EM_ARM, 1, 1, 52, shoff, 0x05000000,
+                        52, 32, 1, 40, len(hdrs), len(hdrs) - 1))
+    out[0:52] = ehdr
+    out[52:84] = struct.pack("<8I", PT_LOAD, text_off, 0, 0, st.size, st.size,
+                             PF_R | PF_X, 4)
+    write_output(path, bytes(out))
 
 
 # ---------------------------------------------------------------------------
@@ -1147,7 +2574,16 @@ def _place_scratch(prof, stub, rows, secs, nobits, zero_secs):
                    info is None, sorted(shares))
 
 
-def plan(elf, config, stub):
+def methods_used(elf, config):
+    """The storage method ids the image's rows will use (0 for a verify-only
+    in-place row): what the stub linker needs to prune decoders. Raises the
+    same config/input errors plan() would."""
+    return {_METHOD_IDS[r.method] for r in _plan_rows(elf, config)[4]}
+
+
+def _plan_rows(elf, config):
+    """Classify the sections and build the rows (uncompressed): returns
+    (secs, xip, nobits, zero_secs, rows). Needs no stub."""
     prof = config.profile
     secs = loadable_sections(elf)
     names = {s.name for s in elf.sections}
@@ -1252,22 +2688,11 @@ def plan(elf, config, stub):
             rows.append(Row(sec.lma, sec.size, "xip", True, [sec.name], sec.lma,
                             sec.size, indices=[sec.index]))
     rows.sort(key=lambda r: r.lma)
+    return secs, xip, nobits, zero_secs, rows
 
-    # Every row's method must be one the stub decodes (design 6). Checked
-    # before compressing, so a mismatch fails fast.
-    if stub.info is not None:
-        for r in rows:
-            if _METHOD_IDS[r.method] not in stub.info.methods:
-                have = ", ".join(sorted(k for k, v in _METHOD_IDS.items()
-                                        if v in stub.info.methods))
-                raise DaisypackError(
-                    f"{' '.join(r.names)}: method {r.method} is not decoded by "
-                    f"stub {stub.path.name} (it has: {have}); choose another "
-                    f"method or a profile whose stub includes it")
 
-    scratch = _place_scratch(prof, stub, rows, secs, nobits, zero_secs)
-
-    # Entry vector (design 5.1).
+def _app_vector(elf, config, secs):
+    """(address, initial SP, reset handler) of the app's vector table."""
     vsym = config.vectors
     if not vsym:
         raise DaisypackError("no app vectors symbol: set [app] vectors or the "
@@ -1287,6 +2712,157 @@ def plan(elf, config, stub):
             f"has VMA {hexa(vsec.addr)} and LMA {hexa(vsec.lma)}")
     voff = vsec.offset + (app_vectors - vsec.addr)
     app_sp, app_reset = struct.unpack_from("<II", elf.data, voff)
+    return app_vectors, app_sp, app_reset
+
+
+def _startup_duties(secs, nobits, zero_secs):
+    """What the app's own startup still has to do: the stub only makes bytes
+    exist at LMAs (and zero-fills sections opted in), so any VMA != LMA copy,
+    and any NOBITS section not opted in, is left to the app. (section, text)."""
+    zeroed = {s.name for s in zero_secs}
+    startup = []
+    for sec in sorted(secs + list(nobits.values()), key=lambda s: s.addr):
+        if sec.type == SHT_NOBITS:
+            if sec.name not in zeroed:
+                startup.append((sec.name, f"nobits {hexa(sec.addr)} .. "
+                                f"{hexa(sec.addr + sec.size)}  {num(sec.size)} B   "
+                                f"not zeroed by the stub"))
+        elif sec.lma != sec.addr:
+            startup.append((sec.name, f"copy {hexa(sec.lma)} -> {hexa(sec.addr)}  "
+                            f"{num(sec.size)} B   (VMA != LMA)"))
+    return startup
+
+
+NOTHING_TO_LOAD = ("nothing to load: no stub attached; the app is written "
+                   "unchanged")
+
+
+@dataclass
+class UnchangedLayout:
+    """The result of planning an image with no rows: no stub, no header, no
+    vector patch. The output is the input, byte for byte."""
+    profile: Profile
+    region_start: int
+    region_limit: int
+    app_vectors: int
+    app_sp: int
+    app_reset: int
+    xip_runs: list
+    image_end: int
+    reserves: list
+    host_lines: list
+    startup: list
+    warnings: list
+
+
+def plan_unchanged(elf, config):
+    """Plan an image whose row list is empty. Every check that applies to the
+    app still runs: section ranges and region fit (in _plan_rows), the app
+    vector, host acceptance rules on the unpatched vector, and reserves."""
+    prof = config.profile
+    secs, xip, nobits, zero_secs, rows = _plan_rows(elf, config)
+    if rows:
+        raise DaisypackError("plan_unchanged: the image has rows")
+    app_vectors, app_sp, app_reset = _app_vector(elf, config, secs)
+    rs = prof.region_start
+    if app_vectors != rs or not any(s.lma <= rs < s.lma + s.size for s in xip):
+        raise DaisypackError(
+            f"nothing to load, so no stub is attached and the app's own vector "
+            f"table must sit at the output region base {hexa(rs)}; "
+            f"{config.vectors} is at {hexa(app_vectors)}")
+    runs = []
+    for sec in sorted(xip, key=lambda s: s.lma):
+        if runs and runs[-1][1] == sec.lma:
+            runs[-1][1] = sec.lma + sec.size
+            runs[-1][2].append(sec.name)
+        else:
+            runs.append([sec.lma, sec.lma + sec.size, [sec.name]])
+    image_end = max(r[1] for r in runs)
+    if image_end > prof.region_limit:
+        raise DaisypackError(
+            f"image end {hexa(image_end)} exceeds region limit "
+            f"{hexa(prof.region_limit)} by {num(image_end - prof.region_limit)} B")
+    for r in config.reserves:
+        if r.start < image_end and rs < r.end:
+            raise DaisypackError(
+                f"reserve '{r.name}' {hexa(r.start)} .. {hexa(r.end)} intersects "
+                f"the image {hexa(rs)} .. {hexa(image_end)}")
+    host = []
+    if not prof.sp_reject and not prof.entry_accept:
+        host.append("no acceptance rules in this profile")
+    else:
+        if prof.entry_accept:
+            if not _in_ranges(app_reset & ~1, prof.entry_accept):
+                raise DaisypackError(f"host rules: the app's reset entry "
+                                     f"{hexa(app_reset)} is not in any accepted "
+                                     f"range")
+            host.append(f"entry {hexa(app_reset)} accepted")
+        else:
+            host.append("entry unchecked (no rule)")
+        if prof.sp_reject:
+            if _in_ranges(app_sp, prof.sp_reject):
+                raise DaisypackError(f"host rules: initial SP {hexa(app_sp)} is in "
+                                     f"a rejected range")
+            host.append(f"sp {hexa(app_sp)} accepted")
+        else:
+            host.append("sp unchecked (no rule)")
+    return UnchangedLayout(prof, rs, prof.region_limit, app_vectors, app_sp,
+                           app_reset, [tuple(r) for r in runs], image_end,
+                           config.reserves, host,
+                           _startup_duties(secs, nobits, zero_secs), [])
+
+
+def format_unchanged_report(lay):
+    prof = lay.profile
+    out = [f"region     {hexa(lay.region_start)} .. {hexa(lay.region_limit)}"
+           f"   (profile {prof.name})",
+           f"vector     {hexa(lay.app_vectors)} .. {hexa(lay.app_vectors + 8)}"
+           f"   the app's own, unpatched: sp {hexa(lay.app_sp)}, "
+           f"reset {hexa(lay.app_reset)}"]
+    for start, end, names in lay.xip_runs:
+        out.append(f"app XIP    {hexa(start)} .. {hexa(end)}   {' '.join(names)}")
+    out.append(f"stub       none   {NOTHING_TO_LOAD}")
+    comps = ", ".join(prof.components) or "none"
+    out.append(f"note       an app that relies on the stub's hand-off side effects "
+               f"(profile components: {comps}) must not expect them when no stub "
+               f"is attached")
+    size = lay.image_end - lay.region_start
+    out.append(f"end        {hexa(lay.image_end)}   used {num(size)} / "
+               f"{num(lay.region_limit - lay.region_start)}   slack "
+               f"{num(lay.region_limit - lay.image_end)}")
+    out.append(f"image      {hexa(lay.region_start)} .. {hexa(lay.image_end)}   "
+               f"{num(size)} B, as linked; no header, no CRCs")
+    for r in lay.reserves:
+        out.append(f"reserved   {r.name} {hexa(r.start)} .. {hexa(r.end)}   clear")
+    out.append("host       " + "; ".join(lay.host_lines))
+    if lay.startup:
+        w = max(len(n) for n, _ in lay.startup)
+        for name, text in lay.startup:
+            out.append(f"left to app {name:<{w}}  {text}")
+    return "\n".join(out) + "\n"
+
+
+def plan(elf, config, stub):
+    prof = config.profile
+    secs, xip, nobits, zero_secs, rows = _plan_rows(elf, config)
+
+    # Every row's method must be one the stub decodes (design 6). Checked
+    # before compressing, so a mismatch fails fast.
+    if stub.info is not None:
+        for r in rows:
+            if _METHOD_IDS[r.method] not in stub.info.methods:
+                have = ", ".join(sorted(k for k, v in _METHOD_IDS.items()
+                                        if v in stub.info.methods))
+                raise DaisypackError(
+                    f"{' '.join(r.names)}: method {r.method} is not decoded by "
+                    f"stub {stub.path.name} (it has: {have}); choose another "
+                    f"method or a profile whose stub includes it")
+
+    scratch = _place_scratch(prof, stub, rows, secs, nobits, zero_secs)
+
+    # Entry vector (design 5.1).
+    vsym = config.vectors
+    app_vectors, app_sp, app_reset = _app_vector(elf, config, secs)
 
     rs = prof.region_start
     covers = any(s.lma <= rs < s.lma + s.size for s in xip)
@@ -1315,17 +2891,7 @@ def plan(elf, config, stub):
     # What the app's own startup still has to do: the stub only makes bytes
     # exist at LMAs (and zero-fills sections opted in), so any VMA != LMA
     # copy, and any NOBITS section not opted in, is left to the app.
-    zeroed = {s.name for s in zero_secs}
-    startup = []
-    for sec in sorted(secs + list(nobits.values()), key=lambda s: s.addr):
-        if sec.type == SHT_NOBITS:
-            if sec.name not in zeroed:
-                startup.append((sec.name, f"nobits {hexa(sec.addr)} .. "
-                                f"{hexa(sec.addr + sec.size)}  {num(sec.size)} B   "
-                                f"not zeroed by the stub"))
-        elif sec.lma != sec.addr:
-            startup.append((sec.name, f"copy {hexa(sec.lma)} -> {hexa(sec.addr)}  "
-                            f"{num(sec.size)} B   (VMA != LMA)"))
+    startup = _startup_duties(secs, nobits, zero_secs)
 
     # Compress last, so every cheap config/input check above fails first.
     # Row CRCs (design 5.3) come from the uncompressed bytes.
@@ -1612,6 +3178,10 @@ def build_output(elf, lay):
     new.append(([add_name(MAIN_SECTION), SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR,
                  dp_piece.start, 0, dp_piece.end - dp_piece.start, 0, 0,
                  lay.stub.align, 0], dp_piece))
+    # A stub linked from a library: its record, in a non-loaded section.
+    record = (lay.stub.linked.record.encode()
+              if lay.stub.linked is not None else None)
+    rec_name = add_name(STUB_RECORD_SECTION) if record is not None else 0
 
     # RAM-LMA sections now carried as payloads: NOBITS, same addr/size/flags.
     to_nobits = {i for r in lay.rows if r.method in COMPRESSORS for i in r.indices}
@@ -1670,9 +3240,14 @@ def build_output(elf, lay):
                 r[5] = len(shstr)
     for r, p in new:
         r[4] = blob_off + (p.start - rs)
+    extra = []
+    if record is not None:
+        extra.append([rec_name, SHT_PROGBITS, 0, 0, pos, len(record), 0, 0, 1, 0])
+        out += record
+        pos = len(out)
     shoff = align(pos, 4)
     out += bytes(shoff - len(out))
-    for r in raw + [r for r, _ in new]:
+    for r in raw + [r for r, _ in new] + extra:
         out += struct.pack("<10I", *r)
 
     # Program headers.
@@ -1699,7 +3274,8 @@ def build_output(elf, lay):
 
     ehdr = d[:16] + struct.pack("<HHIIIIIHHHHHH", e_type, e_machine, e_version,
                                 lay.vector_words[1], 52, shoff, e_flags, 52, 32,
-                                phnum, 40, len(raw) + len(new), e_shstrndx)
+                                phnum, 40, len(raw) + len(new) + len(extra),
+                                e_shstrndx)
     out[0:52] = ehdr
     out[52:52 + 32 * phnum] = b"".join(phdrs)
     return bytes(out)
@@ -1723,6 +3299,35 @@ def write_output(path, data):
 # ---------------------------------------------------------------------------
 # Report
 
+def format_link(st):
+    """Report lines for a stub linked from a library: what is in it and why,
+    sizes, parameters, hook order and dispatch, and loud warnings."""
+    lk = st.linked
+    out = [f"  linked   {lk.library.name}: {lk.options.describe()}"]
+    w = max(len(n) for n in lk.order + [GLUE, TABLES])
+    for n in lk.order:
+        out.append(f"  comp     {n:<{w}} v{lk.versions[n]:<3}"
+                   f"{num(lk.sizes.get(n, 0)):>6} B  {lk.why[n]}")
+    for k in (GLUE, TABLES):
+        if lk.sizes.get(k):
+            out.append(f"  comp     {k:<{w}}     {num(lk.sizes[k]):>6} B  "
+                       + ("dispatch code made by the linker" if k == GLUE
+                          else "table terminators"))
+    for n, why in lk.dropped:
+        out.append(f"  dropped  {n}: {why}")
+    for ph in HOOK_PHASES:
+        hs = ", ".join(f"{f} ({n} {o})" for f, n, o in lk.hooks[ph]) or "none"
+        out.append(f"  {ph:<8} {hs}; {lk.dispatch[ph]}")
+    ds = ", ".join(f"{m} {f} ({n})" for m, n, f in lk.decoders) or "none"
+    out.append(f"  decoders {ds}; {lk.dispatch['decoders']}")
+    for p, v, src, n in lk.params:
+        out.append(f"  param    {p} = 0x{v:X} ({v})  {src}, {n}")
+    out.append(f"  stack    {lk.stack_rule}")
+    for u in lk.unsafe:
+        out.append(f"  WARNING  {u}")
+    return out
+
+
 def format_report(lay):
     prof = lay.profile
     out = []
@@ -1744,6 +3349,8 @@ def format_report(lay):
         sdesc = (f"(not built: {st.path}; assumed {num(st.size)} B; "
                  f"methods unchecked)")
     out.append(f"stub       {hexa(lay.stub_start)} .. {hexa(lay.stub_end)}   {sdesc}")
+    if st.linked is not None:
+        out += format_link(st)
     nverify = sum(1 for r in lay.rows if r.method == "xip")
     extra = f" ({nverify} verify-only)" if nverify else ""
     sc = lay.scratch
@@ -1796,19 +3403,120 @@ def format_report(lay):
 # ---------------------------------------------------------------------------
 # CLI
 
+def _cli_params(items):
+    out = {}
+    for it in items or []:
+        k, eq, v = it.partition("=")
+        if not eq or not k:
+            raise DaisypackError(f"--stub-param {it!r}: want NAME=VALUE")
+        try:
+            out[k] = int(v, 0)
+        except ValueError:
+            raise DaisypackError(f"--stub-param {it!r}: {v!r} is not an "
+                                 f"integer") from None
+    return out
+
+
+def stub_request(config, elf, args):
+    """The StubRequest of a pack: the profile's components, the app config's
+    and the command line's adds, removes and parameters (later wins), and the
+    methods the image's rows use."""
+    prof = config.profile
+    params = {}
+    for src, d in (("profile", prof.stub_params), ("app config", config.stub_params),
+                   ("--stub-param", _cli_params(getattr(args, "stub_param", None)))):
+        for k, v in d.items():
+            params[k] = (v, src)
+    add = list(config.stub_add) + list(getattr(args, "stub_add", None) or [])
+    remove = list(config.stub_remove) + list(getattr(args, "stub_remove", None) or [])
+    return StubRequest(list(prof.components), add, remove, params,
+                       methods_used(elf, config), prof.name)
+
+
+def link_options(args):
+    return LinkOptions(glue=not getattr(args, "stub_table", False),
+                       prune=not getattr(args, "stub_all_decoders", False),
+                       pack=not getattr(args, "stub_ld_order", False),
+                       unsafe_no_cache_maintenance=getattr(
+                           args, "unsafe_no_cache_maintenance", False))
+
+
+def resolve_stub(config, elf, args=None, dry_run=False):
+    """The stub a pack uses. An explicit --stub (a prebuilt ld stub) wins,
+    then --stub-library, then the profile's stub_library, then the profile's
+    prebuilt `stub`. A library stub is linked for this image (its decoders
+    follow the rows' methods). `args` is the pack namespace, or None for the
+    profile's choice with default link options. In a dry run a missing
+    profile stub or library gives a placeholder."""
+    stub_arg = getattr(args, "stub", None)
+    lib_arg = getattr(args, "stub_library", None)
+    if stub_arg and lib_arg:
+        raise DaisypackError("--stub and --stub-library are exclusive")
+    lib_path = None
+    if stub_arg:
+        # Override the profile's stub (stub development, in-tree builds).
+        # Relative to the cwd; an explicit stub must exist, even for a dry run.
+        stub_path = Path(stub_arg).resolve()
+        if not stub_path.is_file():
+            raise DaisypackError(f"--stub {stub_arg}: not found")
+        config.profile.stub = stub_path
+    elif lib_arg:
+        lib_path = Path(lib_arg).resolve()
+        if not lib_path.is_file():
+            raise DaisypackError(f"--stub-library {lib_arg}: not found")
+    elif config.profile.stub_library is not None:
+        lib_path = config.profile.stub_library   # wins over a profile's `stub`
+    if lib_path is None:
+        for opt in ("stub_add", "stub_remove", "stub_param"):
+            if getattr(args, opt, None):
+                raise DaisypackError(f"--{opt.replace('_', '-')} needs a stub "
+                                     f"linked from a library (--stub-library, "
+                                     f"or the profile's stub_library)")
+        if config.stub_add or config.stub_remove or config.stub_params:
+            raise DaisypackError(f"{config.path} [stub]: needs a stub linked from "
+                                 f"a library (--stub-library, or the profile's "
+                                 f"stub_library)")
+        if config.profile.stub is None:
+            raise DaisypackError(f"profile {config.profile.name}: no stub")
+        return load_stub(config.profile, dry_run)
+    if not lib_path.is_file():
+        if not dry_run:
+            raise DaisypackError(f"stub library {lib_path} not found "
+                                 f"(not built?)")
+        return StubInfo(lib_path, False, PLACEHOLDER_STUB_SIZE)
+    return link_stub(load_library(lib_path), stub_request(config, elf, args),
+                     link_options(args))
+
+
 def cmd_pack(args):
     if not args.dry_run and not args.output:
         raise DaisypackError("pack: -o OUT.elf is required (or use --dry-run)")
     config = load_config(args.config, args.profile_dir)
-    if args.stub:
-        # Override the profile's stub (stub development, in-tree builds).
-        # Relative to the cwd; an explicit stub must exist, even for a dry run.
-        stub_path = Path(args.stub).resolve()
-        if not stub_path.is_file():
-            raise DaisypackError(f"--stub {args.stub}: not found")
-        config.profile.stub = stub_path
+    if args.stub and args.stub_library:
+        raise DaisypackError("--stub and --stub-library are exclusive")
     elf = read_elf(args.input)
-    stub = load_stub(config.profile, args.dry_run)
+    if not _plan_rows(elf, config)[4]:
+        # Nothing for a stub to do: attach none, patch nothing, and write the
+        # app as it is (every check that applies to the app still ran).
+        if args.emit_stub:
+            raise DaisypackError(f"--emit-stub: {NOTHING_TO_LOAD}; there is no "
+                                 f"stub to write")
+        report = format_unchanged_report(plan_unchanged(elf, config))
+        sys.stdout.write(report)
+        if args.map:
+            try:
+                with open(args.map, "w", newline="\n", encoding="utf-8") as f:
+                    f.write(report)
+            except OSError as e:
+                raise DaisypackError(f"cannot write {args.map}: {e.strerror or e}")
+        if not args.dry_run:
+            write_output(args.output, bytes(elf.data))
+        return 0
+    stub = resolve_stub(config, elf, args, args.dry_run)
+    if args.emit_stub:
+        if stub.linked is None:
+            raise DaisypackError("--emit-stub writes a stub linked from a library")
+        write_stub_elf(args.emit_stub, stub)
     lay = plan(elf, config, stub)
     report = format_report(lay)
     sys.stdout.write(report)
@@ -2070,15 +3778,37 @@ def cmd_info(args):
         raise
     if any(s.name == ".daisypack.info" for s in elf.sections):
         sys.stdout.write(format_stub_info(read_stub(args.file)))
+        sys.stdout.write(format_stub_record(elf))
         return 0
     pi = inspect_packed(elf)
     if pi is None:
-        raise DaisypackError(f"{args.file}: neither a stub (no .daisypack.info "
-                             f"section) nor a packed image (no stub head "
-                             f"reached from the vector at the lowest PT_LOAD)")
+        raise DaisypackError(f"{args.file}: not a daisypacked image: neither a "
+                             f"stub (no .daisypack.info section) nor a packed "
+                             f"image (no stub head reached from the vector at "
+                             f"the lowest PT_LOAD). An app packed with nothing "
+                             f"to load is written unchanged, with no stub")
     text, ok = format_packed_info(pi)
     sys.stdout.write(text)
+    sys.stdout.write(format_stub_record(elf))
     return 0 if ok else 1
+
+
+def stub_record(elf):
+    """The .daisypack.stub record (key=value text) of a stub or packed image
+    whose stub was linked from a library, or None."""
+    sec = next((s for s in elf.sections if s.name == STUB_RECORD_SECTION), None)
+    if sec is None:
+        return None
+    return bytes(elf.section_bytes(sec)).decode("utf-8", "replace")
+
+
+def format_stub_record(elf):
+    text = stub_record(elf)
+    if text is None:
+        return ""
+    out = [f"stub record ({STUB_RECORD_SECTION}):"]
+    out += [f"  {ln}" for ln in text.splitlines() if ln]
+    return "\n".join(out) + "\n"
 
 
 def build_parser():
@@ -2093,6 +3823,29 @@ def build_parser():
     p.add_argument("--map", metavar="FILE", help="also write the layout report")
     p.add_argument("--profile-dir", action="append", default=[], metavar="DIR",
                    help="extra profile search directory (repeatable)")
+    p.add_argument("--stub-library", metavar="LIB.a",
+                   help="link the stub from this component library (default: "
+                        "the profile's stub_library)")
+    p.add_argument("--stub-add", action="append", default=[], metavar="COMP",
+                   help="add a component to the stub (repeatable)")
+    p.add_argument("--stub-remove", action="append", default=[], metavar="COMP",
+                   help="remove a component of the profile's list (repeatable)")
+    p.add_argument("--stub-param", action="append", default=[],
+                   metavar="NAME=VALUE", help="set a stub parameter (repeatable)")
+    p.add_argument("--unsafe-no-cache-maintenance", action="store_true",
+                   help="allow a linked stub with no hand-off cache maintenance "
+                        "(negative-control tests only)")
+    p.add_argument("--stub-table", action="store_true",
+                   help="linked stub: dispatch through tables, as an ld-built "
+                        "stub does, not generated code (for comparison)")
+    p.add_argument("--stub-all-decoders", action="store_true",
+                   help="linked stub: every decoder of the library, not only "
+                        "the methods the rows use")
+    p.add_argument("--stub-ld-order", action="store_true",
+                   help="linked stub: sections in ld's input order, not packed "
+                        "to minimise alignment padding")
+    p.add_argument("--emit-stub", metavar="FILE",
+                   help="also write the linked stub as its own stub ELF")
     p.add_argument("--stub", metavar="STUB.elf",
                    help="use this stub ELF instead of the profile's "
                         "(relative to the current directory)")
@@ -2100,6 +3853,10 @@ def build_parser():
     i = sub.add_parser("info", help="describe a stub or packed image")
     i.add_argument("file")
     i.set_defaults(func=cmd_info)
+    c = sub.add_parser("check-library",
+                       help="statically check a stub component library")
+    c.add_argument("library", metavar="LIB.a")
+    c.set_defaults(func=cmd_check_library)
     return ap
 
 

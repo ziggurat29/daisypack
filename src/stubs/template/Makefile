@@ -1,7 +1,7 @@
 # The template stub. Build from the repo root, for example:
 #   make -C src/stubs/template
 STUB_NAME := template
-STUB_SRCS := hooks.c info.c
+STUB_SRCS := fail.c info.c
 
 include ../common/stub.mk
 

@@ -61,7 +61,7 @@ def test_rela_refused(tmp_path):
 
 
 def test_unknown_reloc_type_refused(tmp_path):
-    _err(tmp_path, "type 47.*does not rebase",
+    _err(tmp_path, "R_ARM_THM_MOVW_ABS_NC.*does not rebase",
          extra_relocs=[(12, 47, "daisypack_entry")])   # R_ARM_THM_MOVW_ABS_NC
 
 

@@ -119,7 +119,10 @@ def test_stub_info(host, timing, capsys):
     assert set(methods) == {0, 1, 2, 4}
     assert list(info.work) == [0] * 8
     assert info.stack % 8 == 0 and info.stack >= 48
-    assert stub.size < 1280  # 1008 to 1184 B with the hand-off cache maintenance
+    # 1008 to 1184 B as one hooks.c; 1164 to 1424 B as separately compiled
+    # components (each has its own literal pool and table entries, and the
+    # decoders, hooks and failure path are called through tables or by symbol)
+    assert stub.size < 1472
     with capsys.disabled():
         print(f"\n[{info.id}] loadable size {stub.size} B, stack {info.stack} B")
 

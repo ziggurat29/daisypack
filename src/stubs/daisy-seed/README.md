@@ -1,11 +1,20 @@
 # stubs/daisy-seed: Electrosmith Daisy Seed (STM32H750)
 
-One source (`hooks.c`, `info.c`), built once per variant with `-D` defines.
-From the repo root, in the toolchain container:
+A set of components (`components/*.c`, plus the generic ones in
+`../common/`), each compiled once and archived as
+`build/stubs/daisy-seed/daisy-seed.a`. **The archive is what ships: the packer
+links the stub from it at pack time** (the profiles name it with
+`stub_library`; in this repo pass `--stub-library
+build/stubs/daisy-seed/daisy-seed.a`). The variants below are the same
+component lists linked with `ld` (`Makefile`, and `NOTES.md` section 9): the
+reference the packer's linker is tested against, the stubs the hardware
+experiments use, and the override (`pack --stub`). From the repo root, in the
+toolchain container:
 
     make -C src/stubs/daisy-seed
+    make -C src/stubs/daisy-seed experiments
 
-Each variant is `build/stubs/daisy-seed/<name>/<name>.elf`:
+Each `ld`-built variant is `build/stubs/daisy-seed/<name>/<name>.elf`:
 
 | Variant | Profile | Host | Region | Hooks |
 |---|---|---|---|---|
@@ -14,15 +23,22 @@ Each variant is `build/stubs/daisy-seed/<name>/<name>.elf`:
 | `daisy-seed-stock-bl-timing` | `daisy-seed-stock-bl` | as above | as above | as above, plus the cycle count |
 | `daisy-seed-no-bl-timing` | `daisy-seed-no-bl` | as above | as above | as above, plus the cycle count |
 
-The `-timing` variants are the same stub with `-DDS_TIMING`: the entry hook
-starts the DWT cycle counter and the hand-off hook stores it (below). Use
-them to measure load time; ship the plain ones. A variant is the host
-define (`DS_HOST_STOCK_BL` or `DS_HOST_NO_BL`) plus feature defines; a new
-feature (for example an SDRAM bring-up hook) is one more define in the
-Makefile's variant list and its code in `hooks.c`.
+The `-timing` variants are the same stub plus the component `ds_timing`: its
+entry hook starts the DWT cycle counter and its hand-off hook stores it
+(below). Use them to measure load time; ship the plain ones. A variant is a
+host's failure component (`ds_fail_dfu` or `ds_fail_blink`) plus feature
+components; a new feature (for example an SDRAM bring-up hook) is a new
+component in `components/` and its name in the variant lists (`variants.mk`,
+which the Makefile and the host tests both read) or a profile's
+`components`. The packer's own link of the same list is smaller than the
+`ld` one (`NOTES.md` section 9) and needs no toolchain at pack time.
 
 The stub runs at reset clocks (64 MHz HSI) with caches off and no HAL. The
-packer takes a stub from a profile, or from `pack --stub`.
+packer links it from the profile's library, or takes a prebuilt one from
+`pack --stub`. If the app has nothing to load (no RAM rows), no stub is
+attached at all and the app is written unchanged; the hand-off effects below
+(for example `boot_info` and the FPU enable on `daisy-seed-no-bl`) then do not
+happen.
 
 ## Diagnostic words
 
@@ -44,7 +60,9 @@ libDaisy's `boot_info` is at `0x38800000` (`NOTES.md`, section 7).
 - **stock-bl:** write `DIAG_FAIL`, set `boot_info.status = INF_TIMEOUT`, reset
   the chip. The bootloader then stays in DFU.
 - **no-bl:** write `DIAG_FAIL`, then blink the LED (PC7) forever: reason N is
-  N blinks (about 250 ms on, 250 ms off), then a pause of about 1.5 s.
+  N blinks (about 250 ms on, 250 ms off), then a pause of about 1.5 s. The
+  LED and the rate are compile-time constants of `ds_fail_blink`, not
+  parameters: a board with another LED has its own fail component.
 
 Deferred until needed and tested on hardware: a split profile (stub in
 flash, payloads in QSPI) and the SDRAM variants (see `NOTES.md`, section 5).

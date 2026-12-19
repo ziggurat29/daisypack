@@ -201,7 +201,7 @@ def test_lz4_external_elf(tmp_path):
                    encoding="utf-8")
     config = dp.load_config(cfg, [PROFILE_DIR])
     elf = dp.read_elf(os.environ["DAISYPACK_TEST_ELF"])
-    lay = dp.plan(elf, config, dp.load_stub(config.profile, True))
+    lay = dp.plan(elf, config, dp.resolve_stub(config, elf, None, True))
     rows = [r for r in lay.rows if r.method == "stored"]
     assert rows
     for r in rows:

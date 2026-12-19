@@ -11,10 +11,12 @@ const struct daisypack_info daisypack_info = {
     .size = sizeof(struct daisypack_info),
     .methods = METHODS,
     /* From the -fstack-usage (.su) files: the deepest chain is
-     * daisypack_core (16) -> decode (8) -> dp_lz4 (24) = 48 bytes, and the
-     * template hooks use none. Plus 32 for a fault exception frame, rounded
-     * up to 8. A board whose hooks use stack must raise this to cover the
-     * deepest hook (hooks are called from daisypack_core, at depth 16). */
+     * daisypack_core (16) -> dp_decode (4) -> decode_lz4 (8) -> dp_lz4 (24) =
+     * 52 bytes, and the template has no hooks. Plus 32 for a fault exception
+     * frame, rounded up to 8. A board whose components use stack must raise
+     * this to cover the deepest hook (called from daisypack_core, 16, through
+     * the table dispatch, 8): the largest `stack` key among the components,
+     * plus 24, plus 32. The packer's linker applies that rule itself. */
     .stack = 96,
     .work = {0},
     .id = "template",

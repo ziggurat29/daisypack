@@ -222,9 +222,14 @@ runtime library.
 ### 4.2 Target profile: facts about a chip, a board and a host
 
 These do not change from one app to the next. A profile is **a TOML file
-plus one prebuilt stub ELF** with the same base name. The stub is the core
-loop and all of the profile's hooks in one ELF, built once when the profile
-is built. Users therefore need no cross toolchain at pack time.
+plus a way to get its stub**. By default (13) the TOML names a component
+library, `stub_library = "daisy-seed.a"` (relative to the TOML), and lists
+the stub's `components`; the packer links the stub from the library at pack
+time, for each image. The stub is the core loop and the profile's hooks, in
+one blob. Users need no cross toolchain at pack time, because the packer does
+the linking itself. The older form is a prebuilt stub ELF, an `ld` link of the
+same components, which `pack --stub PREBUILT.elf` still takes as the
+override (and a profile may still name with `stub = "<profile>.elf"`).
 
 **Each fact lives in exactly one of the two files [decided]:**
 
@@ -248,7 +253,9 @@ is built. Users therefore need no cross toolchain at pack time.
   - **Host acceptance rules**, checked at pack time: e.g. the address ranges
     a bootloader accepts for the entry vector's words 0 and 1.
   - **The default app-vectors symbol** (e.g. `g_pfnVectors`).
-  - **The stub's file name** (`stub = "<profile>.elf"`).
+  - **Where the stub comes from:** `stub_library = "<platform>.a"` and the
+    `components` list (13.4), or, for a prebuilt stub, `stub = "<profile>.elf"`.
+    The two are exclusive.
 
 The stub's hooks are:
   - *entry*, first thing after reset: may decide the image is already
@@ -332,20 +339,70 @@ The report is in address order:
 
 ```
 region     0x90040000 .. 0x907FF000   (profile daisy-seed-stock-bl)
-app XIP    0x90040000 .. 0x9006A3F0   .isr_vector .text .rodata
-stub       0x9006A3F0 .. 0x9006A5C4   daisy-seed-stock-bl.elf (abi 1, stored+lz4)
-header     0x9006A5C4 .. 0x9006A63C   4 rows
-payload    0x9006A63C .. 0x90073D10   .itcm_text lz4 18,712 -> 12,980
-...
-end        0x9007B120   used 241,952 / 8,122,368   slack 7,880,416
-image      0x90040000 .. 0x9007B120   241,952 B  image_crc 0x...  table_crc 0x...  fill 0xFF 14 B
-reserved   settings 0x907F0000 .. 0x90800000   clear
+vector     0x90040000 .. 0x90040008   patched: app vector table, word 1 -> stub
+app XIP    0x90040000 .. 0x90040558   .isr_vector .text .data
+stub       0x90040558 .. 0x90040984   daisy-seed.a (1,068 B, 'daisy-seed-stock-bl:537e2d2b', ABI 1; decodes lz4, stored, xip, zero)
+  linked   daisy-seed.a: dispatch=generated decoders=used layout=packed
+  comp     head             v1      36 B  always
+  comp     core             v2     224 B  always
+  comp     ds_d2sram_clock  v1      28 B  profile
+  comp     ds_fail_dfu      v1      60 B  profile
+  comp     ds_cache_handoff v1     128 B  profile
+  comp     crc32            v1     116 B  needed by core for dp_crc32
+  comp     ds_bkp           v1      44 B  needed by ds_fail_dfu for ds_bkp_enable
+  comp     ds_cache_util    v1      66 B  needed by ds_cache_handoff for ds_dcache_setway
+  comp     ds_ccr_now       v1      10 B  default for ds_launcher_ccr (needed by ds_cache_handoff)
+  comp     dec_stored       v1      28 B  decoder for method 1 (stored), which the rows use
+  comp     dec_lz4          v1     220 B  decoder for method 2 (lz4), which the rows use
+  comp     dec_zero         v1      18 B  decoder for method 4 (zero), which the rows use
+  comp     fill             v1      62 B  needed by dec_zero for dp_fill
+  comp     (generated)              28 B  dispatch code made by the linker
+  entry    none; no hooks: bound to dp_decode's return 0
+  bringup  d2sram_clock (ds_d2sram_clock 00500); bound to d2sram_clock (one hook)
+  handoff  caches_handoff (ds_cache_handoff 99999); bound to caches_handoff (one hook)
+  decoders 1 decode_stored (dec_stored), 2 decode_lz4 (dec_lz4), 4 decode_zero (dec_zero); generated: ...
+  stack    core 16 + generated dispatch 0 (direct or tail calls) + deepest component 32 (ds_cache_handoff) + exception frame 32, rounded up to 8 = 80
+scratch    0x2001FFB0 .. 0x20020000   top of dtcm, 80 B: stack 80 B (no decoder work area)
+header     0x90040984 .. 0x90040A20   5 rows (1 verify-only)
+payload    0x90040A20 .. 0x90040A4E   .itcm_text -> 0x00000000 lz4 44 -> 46
+payload    0x90040A50 .. 0x90040DFD   .comp_table -> 0x24000000 lz4 8,192 -> 941
+payload    0x90040E00 .. 0x90041E00   .rand_table -> 0x30000000 stored 4,096 -> 4,096
+zero       0x24002000 .. 0x24003000   .zero_buf  4,096 B (stub zero-fills)
+end        0x90041E00   used 7,680 / 8,122,368   slack 8,114,688
+image      0x90040000 .. 0x90041E00   7,680 B  image_crc 0x5F627C7C  table_crc 0xD9AB721F  fill 0xFF 5 B
+host       entry 0x90040559 accepted; sp 0x20020000 accepted
+left to app .data  copy 0x90040518 -> 0x20000000  64 B   (VMA != LMA)
+left to app .bss   nobits 0x20000040 .. 0x20000140  256 B   not zeroed by the stub
 ```
 
-(Figures are illustrative.) The app author can read off where our part ends,
-and place their own storage clear of it. The `image` line gives the image's
-size, both CRCs (section 5.3) and how many `0xFF` fill bytes it holds; a dry
-run computes them too, once the stub is built.
+(A real report, of the self-test app's `mixed` layout; the `decoders` line is
+shortened here. An app config with `[reserve]` ranges adds a `reserved` line
+for each, after `image`.) The app author can read off where our part ends, and
+place their own storage clear of it. The `image` line gives the image's size,
+both CRCs (section 5.3) and how many `0xFF` fill bytes it holds. The `comp`
+lines are the stub's contents and the reason for each (13.7); an app that
+needs another host's component, or another decoder, shows it there.
+
+**Nothing to load [decided].** If the plan has no rows at all (every section
+stays in place, no `zero` section, no `verify`), the stub would have nothing
+to do, and `pack` attaches none. It writes the app unchanged: no stub, no
+vector patch, no header and no `.daisypack` sections, and the output's
+loadable bytes equal the input's. Everything that applies to the app is still
+checked (section ranges and region fit, the app's vector table at the region
+base, the host acceptance rules applied to the app's own unpatched vector,
+and reserves). The report says so:
+
+```
+stub       none   nothing to load: no stub attached; the app is written unchanged
+note       an app that relies on the stub's hand-off side effects (profile components: ...) must not expect them when no stub is attached
+```
+
+A stub does more than load. The no-bootloader profile's stub also writes
+`boot_info` and enables the FPU at the hand-off, for example; with no stub,
+neither happens, and an app that relies on such a side effect must not expect
+it. `info` on the result says it is not a daisypacked image. A `--force`
+option to attach a stub regardless is deliberately not provided; it may be
+added if a need appears (for testing, say).
 
 **`info` [decided].** The kind of file is detected, not named. A stub (it
 has `.daisypack.info`) is checked by the same contract as at pack time, then
@@ -355,7 +412,10 @@ from its `PT_LOAD` bytes alone: the lowest segment address is the region
 base, vector word 1 leads to the stub head, and the head to the header. It
 prints the vector, the header and one line per row, then checks `table_crc`,
 `image_crc` and every row (each decoded, its size and CRC compared). Exit
-status is 0 only if all are OK. Any other file is an error.
+status is 0 only if all are OK. If the stub was linked from a library, the
+`.daisypack.stub` record is printed after the checks (13.7). Any other file,
+including an app packed with nothing to load, is an error that says it is
+not a daisypacked image.
 
 **The output is an ELF [decided]:**
 
@@ -406,8 +466,9 @@ Starting at the output region's base:
 base:   entry vector        either the app's own (word 1 patched) or a
                             synthesised two-word vector
         app XIP/const sections, if any (as linked)
-        stub                (prebuilt, rebased here by the packer;
-                             begins with the stub head)
+        stub                (linked here from components, or a prebuilt
+                             one rebased by the packer; begins with
+                             the stub head)
         SLI header          (immediately after the stub)
         segment table
         payloads            (RAM-LMA sections, stored or compressed)
@@ -673,9 +734,10 @@ section. The decoders a profile's stub includes are part of that profile.
   figures are in its `NOTES.md` (section 8).
 - **Stub build details** are settled for the template stub
   (`src/stubs/common/stub.mk`, `stub.ld`; `.daisypack.info` is the 80 B
-  `struct daisypack_info` in `daisypack_stub.h`). The Daisy Seed builds
-  several stub variants from one `hooks.c`. Section 13 proposes replacing
-  prebuilt stubs with components assembled at pack time.
+  `struct daisypack_info` in `daisypack_stub.h`). The Daisy Seed stub is a
+  set of components (`components/*.c`), and section 13 describes how the
+  packer assembles them at pack time, which is now the default; the `ld`
+  builds of named component lists remain as the reference and the override.
 - **First-fit placement** into gaps between XIP sections, rather than
   strictly after the last one.
 - **Scratch placement.** For now, a profile's `[scratch]` table names a RAM
@@ -716,21 +778,29 @@ This repo (`daisypack`) is the packager's own project. It is developed and
 proven here, with its own test apps.
 
 **The repo and the vended bundle differ [decided].** Users do not take this
-repo. They take the **bundle**: one script, plus a TOML and a stub ELF per
-profile.
+repo. They take the **bundle**: one script, a TOML per profile, and one
+component library per platform **[decided]**.
 
 ```
 daisypack.py
 profiles/
-  daisy-seed-stock-bl.toml   daisy-seed-stock-bl.elf
-  daisy-seed-no-bl.toml      daisy-seed-no-bl.elf
+  daisy-seed-stock-bl.toml
+  daisy-seed-no-bl.toml
+  daisy-seed.a               the platform's component library
 ```
+
+The profiles name the library (`stub_library = "daisy-seed.a"`, resolved
+relative to the profile), so the bundle needs no options at pack time. The
+stub for each image is linked from it then (13.4); there is no stub ELF per
+profile.
 
 - **How it is published.** The bundle is built into `dist/` (gitignored) and
   attached to a GitHub release, once its stubs have been verified on
-  hardware. No prebuilt binaries are committed. Each stub records its own
-  git hash in `.daisypack.info`, so a file can always be traced to its
-  source.
+  hardware. No prebuilt binaries are committed, and that still holds for the
+  library (`daisy-seed.a` is built from `src/stubs/daisy-seed/`, into
+  `build/`). A stub records its provenance in the output's `.daisypack.stub`
+  section, including the library's CRC-32 and the id of the stub, so a file
+  can always be traced to its source.
 - **How users take it.** They vendor the bundle into their own tree. During
   co-development, a project can point a path variable (e.g.
   `DAISYPACK_DIR`) at this repo's local `dist/` instead.
@@ -745,7 +815,7 @@ src/
                          decoder, linker-script template, make fragment
     template/            minimal generic Cortex-M stub, empty hooks: where
                          stub authors start
-    daisy-seed/          hooks.c, profiles/*.toml, Makefile, NOTES.md
+    daisy-seed/          components/*.c, profiles/*.toml, Makefile, NOTES.md
 libs/                    third-party submodules (CMSIS, a deflate decoder)
 tests/
   host/                  pack + reference unpack, native decoders, output ELF
@@ -760,8 +830,8 @@ tools/                   dev helpers
 
 **Stub directories are self-contained [decided].** Each depends only on
 `stubs/common/` and `libs/`, never on another board's directory. Supporting a
-new board means copying `template/`, writing its `hooks.c` and profile TOMLs,
-and running `make`. This repo builds the Daisy Seed stubs. Other boards'
+new board means copying `template/`, writing its components (hooks and a
+fail handler) and profile TOMLs, and running `make`. This repo builds the Daisy Seed stubs. Other boards'
 stubs are their authors' to build.
 
 **Host requirement:** Python 3.11+ (for `tomllib`), and nothing else.
@@ -818,11 +888,15 @@ print(len(d), len(z.compress(d) + z.flush()),
   run on the raw `.bin` of the image described there, 2026-12-17.
 - Board-specific facts are cited in each board's `NOTES.md`.
 
-## 13. Stubs assembled from components **[proposed]**
+## 13. Stubs assembled from components **[decided; partly built]**
 
-Status: proposed 2026-12-18, for review. Nothing here is implemented. When
-it is adopted, it replaces the one-prebuilt-stub-per-profile model of
-sections 5.2, 6 and 11.1, and those sections will be rewritten to match.
+Status: proposed 2026-12-18. Steps 1 and 2 of 13.10 were built and made the
+default on 2026-12-19: the stub is linked at pack time from a component
+library, and the one-prebuilt-stub-per-profile model of sections 4.2, 5.2 and
+11.1 is now only the override (`pack --stub`). What 13.3, 13.4, 13.7 and
+13.9 say is what the code does; 13.5 (a platform module), the hand-off
+policies of 13.6, 13.8 (bundle form) and 13.11 on are still proposals, and
+are tagged where they differ.
 
 ### 13.1 Why
 
@@ -866,58 +940,157 @@ rebuilt.
 - **Platform logic.** A Python module per platform (13.5) that decides which
   components go in, with which parameters.
 
-### 13.3 Component metadata
+### 13.3 Component metadata **[decided; built]**
 
-Each object carries a non-loaded `.daisypack.comp` section, so the archive
-needs no separate index. It holds:
-- the component's name, and its ABI version;
-- the phase it joins, if any, and its order within the phase (`after`,
-  `before` other names);
-- what it **provides**: a method id (a decoder), `failure` (exactly one per
-  stub), or a named capability (`crc32`);
-- what it **requires**: other components or capabilities. The packer
-  closes the set over these, and refuses on a conflict or a cycle;
-- its worst-case stack, and its work-area need (decoders);
-- its **parameters**: named, typed slots in a parameter block, with
-  defaults (an LED port and pin, SDRAM timings, a reset clock). The packer
-  writes their values from the profile or the app config, the same way it
-  writes the scratch symbols today.
+Each object carries a non-loaded section, `.daisypack.comp`, so the archive
+needs no separate index. It is not a C struct but text: NUL-terminated
+records of newline-separated `key=value` lines, written by macros in the stub
+SDK (`daisypack_comp.h`: `DP_COMP`, `DP_HOOK_ENTRY`, `DP_HOOK_BRINGUP`,
+`DP_HOOK_HANDOFF`, `DP_DECODER`), so that component authors never write
+one by hand. The linker script discards the section from an `ld`-built stub;
+the packer's linker and `check-library` read it from the objects. An object
+has one main record and one record per hook or decoder, each repeating `name`.
+The keys:
 
-The format is a fixed C struct, like `.daisypack.info`, built from a macro in
-the stub SDK, so that component authors never write it by hand.
+- `name`: the component's name, which is also the tie-break of the hook order;
+- `version`: an integer, bumped when behaviour changes;
+- `phase` (`entry`, `bringup`, `handoff`) and `order` (the sort key): on a
+  hook's record;
+- `method` (two digits): on a decoder's record;
+- `provides`: the exported symbols that are part of an alternatives group, so
+  other components may define the same symbol; `default`: the symbol or
+  symbols for which this component is the default provider;
+- `requires`: components needed for a reason other than a plain call or table
+  reference (calls are found from the symbols);
+- `stack`: the worst-case bytes of stack below the caller, derived from
+  `-fstack-usage`; `work`: a decoder's work-area bytes;
+- `params`: the symbols the packer may patch (below);
+- `leaves`: free text, what the component leaves changed for the app, which
+  the report shows (13.6a); `desc`: one line of text;
+- `role`: `cache-maintenance` (the hand-off cache maintenance) or `dispatch`
+  (the table-walking dispatch functions, which the packer's linker replaces).
 
-### 13.4 The linker
+**Ordering by sort keys.** Hooks do not say "after X". Each registers in a
+section named `.daisypack.fn.<phase>.<order5>.<component name>`, where the
+order is a five-digit zero-padded key, the idea of `.init_array.NNNNN`. A
+phase runs its hooks in the order of those names, so link order does not
+matter and ties fall to the component name. A tie is, however, never left to
+accident: the library checker refuses two components that share a (phase,
+order), except between alternatives of one another (which are never in a stub
+together). The conventional keys are in `daisypack_comp.h` (entry: 00100
+state capture, 00200 cache enable, 00900 timing; hand-off: 00500 ordinary
+work, 00900 timing capture).
+
+**Hand-off 99999 is reserved** for the one component with
+`role=cache-maintenance`. It must run last: only the core's barrier and jump
+follow it, so the writes made by every earlier hand-off hook, for example
+`boot_info` in cacheable backup SRAM, are never left dirty in a D-cache. A
+stub without it is refused unless the user says `--unsafe-no-cache-maintenance`
+(for negative-control tests; the report and the record then say so in
+capitals).
+
+**Parameters.** A parameter is a 4-byte `const volatile u32` global in
+`.rodata`, with a default, named in `params`. The packer writes its value from
+the profile, the app config or `--stub-param`, as it writes the scratch
+symbols. Each costs a literal word and the code to load it, so a decision that
+is fixed by the hardware is not a parameter but a constant the compiler folds
+(the Daisy Seed's fail blinker uses the user LED, PC7, as a constant; a board
+with another LED has its own fail component). What stays a parameter is a
+choice that really is made per app: `ds_cache_enable`'s `ds_cache_ic` and
+`ds_cache_dc`.
+
+### 13.4 The linker **[decided; built]**
 
 The packer links the core and the chosen components into one blob at the
 stub's final address:
-1. **Select.** Start from the platform module's list (13.5), and close it
-   over `requires`.
-2. **Generate glue.** For each phase, a call list in the declared order. For
-   decoding, a table from method id to decode function. The glue is
-   generated data and a small fixed dispatcher in the core, not generated
-   code.
-3. **Lay out.** The core first (its head is the entry), then the components
-   in a deterministic order, each section aligned as its object requires.
-4. **Resolve and relocate.** Global symbols are resolved across the chosen
-   objects. An unresolved reference names the component that needs it.
-5. **Report.** Every component, its size, and why it is in (13.7).
+1. **Select, and close.** `head` and `core` are always in. Then the
+   profile's `components`, plus the app config's and command line's adds,
+   less its removes. The set is closed over two kinds of dependency:
+   - `requires` covers the dependencies that are not calls: a component
+     that needs another for a reason the symbols do not show.
+   - Undefined symbols cover the rest. An undefined symbol pulls in an
+     archive member only when that member is its **sole definer**. For a
+     symbol with several definers (an alternatives group: every definer lists
+     it in `provides`, at most one also in `default`), an **explicit choice
+     wins** (a component named in the list, the config or the command line),
+     else the group's default is taken. A group where nobody chose and there
+     is no default is an **error that names the symbol and every
+     candidate**, as is a list that takes two definers of one group. The
+     decoders are selected by method, not by symbol: see decoder pruning
+     below.
+2. **Section gc.** Within the chosen objects only the sections reached by
+   relocation from the head, the hooks and the decoders are kept, as
+   `--gc-sections` would; a function nobody calls costs nothing.
+3. **Generate the dispatch.** The core calls four functions, `dp_run_entry`,
+   `dp_run_bringup`, `dp_run_handoff` and `dp_decode`. In a stub linked by
+   `ld` they are table walks (`dispatch.c`, over the tables the linker script
+   collects). The packer's linker replaces `dispatch.c` and **synthesises
+   them as straight-line Thumb code**: a phase with no hooks binds to a
+   `return 0`; a phase with a **single hook is bound directly** to it (no
+   wrapper at all); a phase with several is a push, a `bl` per hook in sort
+   order, a pop. `dp_decode` is a compare-and-branch chain over the decoders
+   present. This removes the tables, their terminators and the table walk, and
+   it is a decision that `ld` could only make at run time.
+4. **Decoder pruning.** A decoder is kept only for a storage method that the
+   image's rows use (and method 0, in place, needs none). A stored-and-zero
+   image has no LZ4 decoder. A row with a method no component decodes is an
+   error, as is removing the decoder the rows need.
+5. **Lay out.** The head first (it is the entry), then the remaining
+   sections ordered to waste the least alignment padding (at each step the
+   piece that needs the least padding at the current address), then the
+   generated code and the table terminators, then `daisypack_end`, where the
+   header goes. `--stub-ld-order` keeps `ld`'s order instead.
+6. **Resolve and relocate.** Global symbols are resolved across the chosen
+   objects and each relocation applied, all at stub address 0; the packer
+   rebases the stub as before (5.2). The scratch symbols stay `R_ARM_ABS32`.
+   An unresolved reference names the component that needs it.
+7. **Stack.** The stub's declared stack is a rule, not a guess: the core's
+   frame, plus the dispatch frame (8 for a push-and-call phase, 0 for a bound
+   or tail-called one), plus the largest `stack` key of any other chosen
+   component (the decoders' keys include their helpers), plus 32 for a fault's
+   exception frame, rounded up to 8. The report prints the sum.
+8. **Report and record.** Every component, its size, and why it is in (13.7).
 
 **Limits, to keep the linker small.** Components are Thumb-2, built with
 `-Os -ffunction-sections -fdata-sections`, freestanding, with no `.data`,
-`.bss`, small-data or GOT, and only these relocations:
+`.bss` (a `.bss` section in a component is refused: a stub has none),
+small-data or GOT. The supported relocations are:
 - `R_ARM_ABS32`;
-- `R_ARM_THM_CALL`, `R_ARM_THM_JUMP24`, `R_ARM_THM_JUMP11`,
-  `R_ARM_THM_JUMP8`;
-- `R_ARM_THM_MOVW_ABS_NC`, `R_ARM_THM_MOVT_ABS`;
-- `R_ARM_REL32` within the blob.
+- `R_ARM_REL32`;
+- `R_ARM_THM_CALL`, `R_ARM_THM_JUMP24`, `R_ARM_THM_JUMP19`,
+  `R_ARM_THM_JUMP11`, `R_ARM_THM_JUMP8`, each range-checked;
+- `R_ARM_THM_MOVW_ABS_NC` and `R_ARM_THM_MOVT_ABS`.
 
-Anything else is refused with the component's and the section's name. A
-`check-component` command (the planned `check-stub`, generalised) applies
-the same rules at build time, so an author finds out before a user does.
-Within an object, the packer may drop unreferenced function sections, as
-`--gc-sections` does.
+Anything else is refused, naming the relocation, the component and the
+section.
 
-### 13.5 Platform logic: the smart linker
+**check-library.** `daisypack check-library LIB.a` applies the library-wide
+rules statically, over every member, without linking any configuration, so
+that an author finds a collision before a user does and does not need to try
+every build configuration. It reports, and exits 1 on:
+- a member with no parseable record, with unknown keys, with writable data,
+  or with a relocation the linker does not support;
+- a multiply defined symbol that some definer does not declare in
+  `provides`; a `provides` the component does not define; a group with more
+  than one `default`;
+- `requires` naming a component that is not in the library;
+- two components that share a (phase, order) and are not alternatives of each
+  other;
+- hand-off 99999 used by anything but `role=cache-maintenance`, or that role
+  without it;
+- a parameter that is not a 4-byte `.rodata` global;
+- two decoders for one method;
+- no `head` or `core`.
+
+The Daisy Seed Makefile runs it after every archive build and deletes an
+archive that fails it, so a bad library cannot be built and then used.
+
+### 13.5 Platform logic: the smart linker **[proposed; not built]**
+
+As built (2026-12-19), the platform logic is data, not a module: the
+profile's `components` list names what a host needs, and the linker's
+symbol closure and decoder pruning (13.4) add the rest. The rules below,
+which look at the app ELF's facts, remain a proposal.
 
 There is no universal rule engine. The generic core keeps everything that is
 the same everywhere:
@@ -960,7 +1133,7 @@ parameters:
 add = ["irq_quiesce"]
 remove = ["fpu_enable"]   # this app enables the FPU itself
 [stub.params]
-led = "PC7"
+ds_cache_ic = 0           # a parameter of the ds_cache_enable component
 ```
 
 Removing a component that another component requires is an error, which
@@ -1030,18 +1203,27 @@ component with a large effect (983 ms to 14 ms from QSPI on Daisy). It is
 on by default where the platform logic chooses, and the user can switch it
 off.
 
-### 13.7 Report and traceability
+### 13.7 Report and traceability **[decided; built, except where marked]**
 
 - **The report.** `--dry-run` and real runs both list the stub as built:
-  each component, its size, and why it is there ("row `.rand_table` loads to
-  `d2_sram`", "app is hard-float, host runs no `SystemInit`", "app config:
-  add"). This is also how the stub's size is explained.
-- **Recorded in the output.** A non-loaded section in the output ELF holds:
-  - the bundle's name and version;
-  - the component list, with each component's name and version;
-  - the parameter values.
-
-  `info` shows it, so an image can always be traced to what built it.
+  each component, its version and size, and why it is there ("profile",
+  "added", "needed by `ds_fail_blink` for `ds_bkp_enable`", "default for
+  `ds_launcher_ccr`", "decoder for method 2 (lz4), which the rows use"). It
+  also lists the hooks of each phase in order and how each is dispatched
+  (bound directly, generated, or a table), the parameters and where each
+  value came from, and the stack rule. This is also how the stub's size is
+  explained. (Reasons that depend on the app ELF's facts, such as "app is
+  hard-float", belong to the proposed 13.5 and do not exist yet.)
+- **Recorded in the output.** A non-loaded section, `.daisypack.stub`, in the
+  output ELF holds the same facts as `key=value` text: the library and its
+  CRC-32, the stub's id, the link options, the stub's size, stack and methods,
+  each component with its name and version, why it is in, the hooks,
+  the decoders, the parameter values with their sources, the stack rule and
+  any unsafe flag. (The bundle's name and version are not recorded yet.)
+  `info` prints it under `stub record (.daisypack.stub):`, after the image
+  checks, so an image can always be traced to what built it. A stub given
+  with `--stub` has no such record. An image with nothing to load has no stub
+  at all (4.4).
 - **Debug symbols.** The output ELF carries symbols for the assembled
   stub, so a debugger shows its functions by name. `--emit-stub FILE` also
   writes the assembled stub as its own ELF.
@@ -1063,12 +1245,19 @@ same interface.
 exactly as trusted as running the packer itself, and the user guide will
 say so.
 
-### 13.9 Testing
+### 13.9 Testing **[decided; built, except where marked]**
 
 The number of possible stubs grows quickly, so testing is per part:
 - **Components:** each is tested alone in the emulator, behind a test core.
 - **The linker:** its output for a fixed selection must match `ld`'s link of
-  the same objects at the same base, as the rebase test does today.
+  the same objects at the same base, as the rebase test does today. This is
+  built, and it holds exactly: with `--stub-table --stub-all-decoders
+  --stub-ld-order` (table dispatch, every decoder, `ld`'s section order), the
+  linker's output is **byte-identical to `ld`'s for every list in
+  `variants.mk`**, shipped variants and experiments alike. The optimisations
+  (generated dispatch, decoder pruning, padding-aware layout) are then tested
+  against that baseline, in the emulator and by size, rather than by bytes.
+  The library checker (13.4) has its own tests over synthetic libraries.
 - **Platform modules:** tested as plain Python. Given these ELF facts and
   this config, they must choose these components and parameters.
 - **Hardware:** a few combinations per platform. The current target cases
@@ -1077,18 +1266,59 @@ The number of possible stubs grows quickly, so testing is per part:
 
 ### 13.10 Migration
 
-1. Split today's Daisy stubs into a core and components, and add the linker
-   and the archive reader. Behaviour stays the same: the assembled stubs
-   must pass the ten hardware cases.
-2. Add the platform module interface, and the Daisy module with the rules
-   above. Remove `--stub` and the prebuilt stub ELFs from the profiles.
-3. Add explicit overrides and the hand-off policies.
+1. **[done 2026-12-19]** Split today's Daisy stubs into a core and
+   components, and add the linker and the archive reader. Behaviour stays the
+   same: the assembled stubs must pass the ten hardware cases
+   (`tests/target/`, the regression gate).
+2. **[done 2026-12-19]** Linked stubs are the default: the profiles name
+   `stub_library`, and `--stub` remains only as the override. The
+   platform module interface and the Daisy rules of 13.5 are *not* done;
+   what stands in for them is the profile's component list and the
+   linker's closure.
+3. Add explicit overrides and the hand-off policies. (The overrides
+   `--stub-add`, `--stub-remove`, `--stub-param` and `[stub]` in the app
+   config are done; the hand-off policies are not.)
 4. Add the SDRAM component.
 5. Add the deflate decoder, as the first component-only compressor.
 6. Measure the I-cache component for decoding from QSPI.
 7. Decide the bundle form (13.8).
 
 Sources (13.11) come after all of these.
+
+### 13.10a Size **[measured 2026-12-19]**
+
+The point of the split is a smaller image, and of the linker to take the
+decisions that cannot change after the build offline, so that the stub holds
+less machinery to decide at run time. Growth is therefore watched. Bytes of
+loadable stub for the four shipped compositions (`daisy-seed.a`, the
+variants' component lists; LZ4 rows plus a zero-fill row, which is what the
+default needs):
+
+| Composition | one source, before the split | components via `ld`, end of stage A | linked by the packer, now | now, stored + zero rows |
+|---|---|---|---|---|
+| `daisy-seed-stock-bl` | 1008 | 1164 | 1036 | 844 |
+| `daisy-seed-no-bl` | 1124 | 1340 | 1172 | 980 |
+| `daisy-seed-stock-bl-timing` | 1084 | 1248 | 1124 | 932 |
+| `daisy-seed-no-bl-timing` | 1184 | 1424 | 1252 | 1060 |
+
+- Splitting into components cost 156 to 240 B: each component has its own
+  literal pool, and the decoders, hooks and failure path are reached through
+  tables or by symbol.
+- The packer's linker wins that back by generating the dispatch (no tables, no
+  walk: 120 to 128 B), pruning decoders to the methods the rows use (36 B
+  when the rows use LZ4, and 228 B when they need no LZ4 at all) and packing
+  sections (0 to 4 B).
+- Now it is 28 to 68 B over the single source with LZ4 rows, and 124 to 164 B
+  under it with stored rows, since the single source carried every decoder.
+- Making the fail blinker's LED constants rather than patchable parameters
+  (the Daisy Seed's LED is fixed) saved a further 48 B on the no-bl
+  compositions (previously 1220 and 1300 with LZ4 rows, 1028 and 1108 with
+  stored rows).
+- The `ld` build of the same lists is 1200, 1328, 1284 and 1412 B, which is
+  also what the packer's linker gives in table mode (13.9).
+
+The full table, with each option separately, is in the Daisy Seed `NOTES.md`,
+section 9.
 
 ### 13.11 Sources: where the stored bytes come from **[proposed; later]**
 

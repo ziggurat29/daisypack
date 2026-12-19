@@ -3,8 +3,18 @@
 # jumps to the image's entry vector. See ../NOTES.md (sections 1-3, 6).
 
 description = "Daisy Seed, stock Daisy bootloader, image in QSPI"
-stub = "daisy-seed-stock-bl.elf"      # resolved relative to this file's directory
+# The stub is linked at pack time from this component library, resolved
+# relative to this file's directory (in the bundle it sits beside this file;
+# in this repo it is built to build/stubs/daisy-seed/daisy-seed.a, so pass
+# --stub-library). pack --stub PREBUILT.elf uses an ld-built stub instead.
+stub_library = "daisy-seed.a"
 vectors = "g_pfnVectors"              # default app-vectors symbol
+
+# The stub's components. Only what this host needs is named: head and core
+# are always in; helpers and the defaults of alternatives groups are pulled
+# in by symbol; the decoders follow the methods the rows use. The report
+# says why each component is in.
+components = ["ds_d2sram_clock", "ds_fail_dfu", "ds_cache_handoff"]
 
 [memory.itcm]
 kind = "ram"

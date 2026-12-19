@@ -68,24 +68,68 @@ enum {
     DP_FAIL_ROW_CRC = 8    /* a verify-flagged row's CRC mismatched */
 };
 
-/* Hooks, supplied by each board's stub (see src/stubs/template/hooks.c). */
+/* Hook tables and decoders. A stub is a set of components (see
+ * daisypack_comp.h). Each component's hooks and decoders are collected by the
+ * linker script (stub.ld) into 0-terminated tables, in section-name order:
+ *
+ *   dp_entry_fns    runs first. Returns nonzero: "already loaded", stop
+ *                   running entry hooks and skip to the app (no bring-up, no
+ *                   load, no hand-off).
+ *   dp_bringup_fns  before the header is read: clocks, external RAM, ...
+ *   dp_handoff_fns  after the rows are loaded; the last one may be the
+ *                   cache maintenance (order DP_ORD_HANDOFF_CACHE)
+ *   dp_decoders     storage method id -> decoder (method 0, in place, is in
+ *                   the core)
+ */
+typedef u32 (*dp_entry_fn)(void);
+typedef void (*dp_fn)(void);
+/* Returns 0 on success, else a DP_FAIL_* reason. `work` is the decoder work
+ * area (daisypack_work). */
+typedef u32 (*dp_decode_fn)(const struct dp_row *row, u8 *work);
 
-/* Runs first. Nonzero means "already loaded": skip to the hand-off. */
-u32 daisypack_hook_entry(void);
-/* Runs before the header is read: clocks, external RAM, and the like. */
-void daisypack_hook_bringup(void);
-/* Runs after the rows are loaded; may not return (reset trick). */
-void daisypack_hook_handoff(void);
-/* Called on any failure; never returns. */
-void daisypack_hook_failure(u32 reason) __attribute__((noreturn));
+/* dp_decoders ends with a word 0 (method 0 is never in the table). */
 
-/* Decoders and CRC (lz4.c, crc32.c). */
+struct dp_decoder {
+    u32 method;
+    dp_decode_fn fn;
+};
+
+extern const dp_entry_fn dp_entry_fns[];
+extern const dp_fn dp_bringup_fns[];
+extern const dp_fn dp_handoff_fns[];
+extern const struct dp_decoder dp_decoders[];
+
+/* Dispatch: the core calls these four, never the tables. The component
+ * `dispatch` (dispatch.c) defines them by walking the tables above; that is
+ * what an ld-built stub uses. The packer's own linker instead generates them
+ * as straight-line code for the hooks and decoders it selected (or binds a
+ * phase with one hook straight to that hook), and leaves the tables out.
+ *
+ *   dp_run_entry    the entry hooks in order; nonzero as soon as one returns
+ *                   nonzero ("already loaded"), else 0
+ *   dp_run_bringup  the bring-up hooks in order
+ *   dp_run_handoff  the hand-off hooks in order
+ *   dp_decode       0 for method 0 (in place), the decoder's result for a
+ *                   method the stub has, else DP_FAIL_METHOD */
+u32 dp_run_entry(void);
+void dp_run_bringup(void);
+void dp_run_handoff(void);
+u32 dp_decode(const struct dp_row *row, u8 *work);
+
+/* Called on any failure; never returns. Exactly one component defines it (a
+ * declared alternative: ds_fail_dfu or ds_fail_blink on the Daisy). */
+void daisypack_fail(u32 reason) __attribute__((noreturn));
+
+/* Helpers (crc32.c, fill.c, dec_lz4.c). */
 
 /* LZ4 block decode. Returns 0 only if exactly dst_size bytes were produced
  * from the whole of src; nonzero on any malformed or overrunning input. */
 int dp_lz4(const u8 *src, u32 src_size, u8 *dst, u32 dst_size);
 /* zlib-style CRC-32: dp_crc32(0, p, n) starts fresh, and chaining works. */
 u32 dp_crc32(u32 crc, const u8 *p, u32 n);
+/* Copy n bytes from src to dst, or zero-fill dst if `zero`; whole words when
+ * everything is aligned. */
+void dp_fill(u32 dst, u32 src, u32 n, int zero);
 
 /* Self-description, in the non-loaded section .daisypack.info.
  * Python: struct.unpack("<4sHHII8I32s", ...) */

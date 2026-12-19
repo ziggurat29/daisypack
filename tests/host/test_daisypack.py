@@ -43,7 +43,7 @@ def make(tmp_path, secs, syms, toml="", profile="daisy-seed-stock-bl", dry=True)
     cfg.write_text(f'profile = "{profile}"\n{toml}\n', encoding="utf-8")
     config = dp.load_config(cfg, [PROFILE_DIR])
     e = dp.read_elf(elf)
-    stub = dp.load_stub(config.profile, dry)
+    stub = dp.resolve_stub(config, e, None, dry)
     return dp.plan(e, config, stub), config
 
 
@@ -273,7 +273,8 @@ def test_extends_merge(tmp_path):
     assert not p.memory["qspi"].available
     assert p.sp_reject == [] and p.entry_accept == []
     assert p.region_start == 0x08000000
-    assert p.stub.name == "daisy-seed-no-bl.elf"
+    assert p.stub is None and p.stub_library.name == "daisy-seed.a"   # inherited
+    assert "ds_fail_blink" in p.components                             # replaced
 
 
 def test_extends_cycle(tmp_path):
@@ -536,7 +537,7 @@ def test_external_elf(tmp_path):
                    encoding="utf-8")
     config = dp.load_config(cfg, [PROFILE_DIR])
     elf = dp.read_elf(os.environ["DAISYPACK_TEST_ELF"])
-    lay = dp.plan(elf, config, dp.load_stub(config.profile, True))
+    lay = dp.plan(elf, config, dp.resolve_stub(config, elf, None, True))
     report = dp.format_report(lay)
     print(report)
     assert lay.rows, report

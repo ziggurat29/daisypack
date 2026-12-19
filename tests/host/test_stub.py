@@ -131,7 +131,7 @@ class Image:
         base_word = emu.uc.mem_read(FLASH_BASE, 8)
         sp0, entry = struct.unpack("<II", bytes(base_word))
         stops = {"app": APP_RESET,
-                 "fail": self.syms["daisypack_hook_failure"]}
+                 "fail": self.syms["daisypack_fail"]}
         got = emu.run(entry, stops, sp=sp0)
         assert got is not None, "stub did not finish (instruction cap)"
         if got == "fail":

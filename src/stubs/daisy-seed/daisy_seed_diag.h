@@ -64,6 +64,7 @@
 #define DS_SCB_CSSELR 0xE000ED84u
 #define DS_SCB_ICIALLU 0xE000EF50u
 #define DS_SCB_DCISW 0xE000EF60u
+#define DS_SCB_DCCSW 0xE000EF6Cu
 #define DS_SCB_DCCISW 0xE000EF74u
 /* CCR as the launcher left it, for the restore at hand-off. */
 #define DS_CACHE_CCR_SAVE DS_REG32(0x38800FECu)
