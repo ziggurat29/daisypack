@@ -143,6 +143,20 @@ to use the tool.
 - `daisy-seed-no-bl`: no bootloader, in internal flash.
 - What a profile can and cannot do, and why a mismatch is a pack-time
   error.
+- **Memory ranges.** Each `[memory.NAME]` of a profile has `kind` (`ram` or
+  `nv`), `start`, `size`, and optionally `limit` (usable only up to there),
+  `available = false` with a `why` (the packer refuses to place anything
+  there), and, on RAM ranges only, `requires = ["component", ...]`. A linked
+  stub gets the named components only when some row loads into that range
+  (verify-only rows of in-place sections do not count); the report says why
+  each is in. `--stub-remove` of such a component is refused, an unknown
+  name is the usual unknown-component error, and `requires` on an `nv` range
+  is an error at profile load. With a prebuilt `--stub` the packer cannot
+  know what the stub contains, so it only warns that the rows need the
+  component. Example: the Daisy profiles' SDRAM range requires
+  `ds_sdram_16mx32`, which starts the FMC and the board's SDRAM before the
+  load. Such a component is board-specific (named for the class of chip it
+  drives); a board with another chip names its own.
 
 ## 8. Notes for libDaisy apps
 

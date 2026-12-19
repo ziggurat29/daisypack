@@ -33,7 +33,8 @@ STUB_CFLAGS += -I. -Icomponents
 COMMON_COMPS := $(basename $(STUB_COMMON_SRCS))
 DS_COMPS := ds_bkp ds_d2sram_clock ds_cache_util ds_cache_handoff ds_ccr_now \
             ds_cache_enable ds_boot_info ds_fpu_enable ds_timing ds_fail_dfu \
-            ds_fail_blink ds_probe ds_sim_launcher_caches ds_nomaint
+            ds_fail_blink ds_probe ds_sim_launcher_caches ds_nomaint \
+            ds_sdram_16mx32
 ALL_COMPS := $(COMMON_COMPS) $(DS_COMPS)
 ALL_OBJS  := $(addprefix $(OBJDIR)/,$(addsuffix .o,$(ALL_COMPS)))
 

@@ -1,0 +1,33 @@
+# Self-test app, layout "sdram-reinit": the "sdram" layout (sdram-no-bl.toml,
+# which see), whose app, after the first pass of checks, initialises the SDRAM
+# again at register level, as an app would, and checks the rows again.
+profile = "daisy-seed-no-bl"
+
+[defaults]
+method = "lz4"
+
+[sections.".text"]          # in place: verify-only row
+verify = true
+
+[sections.".r_sd_lz4"]      # starts at the first byte of SDRAM
+method = "lz4"
+verify = true
+
+[sections.".r_sd_stored"]
+method = "stored"
+verify = true
+
+[sections.".r_sd_odd"]      # odd address, odd size
+method = "lz4"
+verify = true
+
+[sections.".r_sd_end"]      # ends at the last byte of SDRAM
+method = "lz4"
+verify = true
+
+[sections.".r_sd_dtcm"]     # outside SDRAM
+method = "stored"
+verify = true
+
+[sections.".z_sd_zero"]     # NOBITS, 1 MiB, opted into zero-fill
+zero = true

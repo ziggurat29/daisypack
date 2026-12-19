@@ -1129,8 +1129,9 @@ returns:
 Its rules can be as specific as the platform warrants. For example, on the
 Daisy Seed:
 - **Clocks.** A row that loads into D2 SRAM requires `d2sram_clock`.
-- **External RAM.** A row into SDRAM requires `fmc_sdram`, with timings
-  from the profile.
+- **External RAM.** A row into SDRAM requires `ds_sdram_16mx32` (built as a
+  `requires` on the profile's `[memory.sdram]`; its timings are constants,
+  chosen for the fitted part, not profile values).
 - **FPU.** A no-bootloader host, with an app whose ELF attributes say
   hard-float, requires `fpu_enable`. libDaisy's RAM-app startup skips
   `SystemInit` (`NOTES.md`).
@@ -1361,7 +1362,15 @@ The number of possible stubs grows quickly, so testing is per part:
 3. Add explicit overrides and the hand-off policies. (The overrides
    `--stub-add`, `--stub-remove`, `--stub-param` and `[stub]` in the app
    config are done; the hand-off policies are not.)
-4. Add the SDRAM component.
+4. **[done 2026-12-19]** Add the SDRAM component. Built: `ds_sdram_16mx32`
+   (`src/stubs/daisy-seed`, `NOTES.md` section 10), and the profile key that
+   links it only when needed: `requires = [...]` on a RAM `[memory.X]` range
+   names components that a linked stub gets when some row loads into that
+   range (the report says why; `--stub-remove` of one is refused; with a
+   prebuilt `--stub` the packer can only warn). Self-test and hardware cases
+   (`sdram-*`, `sdram-reinit-*`) pass on both Daisy profiles; an app that
+   initialises the SDRAM again keeps the loaded rows (`NOTES.md` section
+   10). Not yet tried: a run with libDaisy's own initialisation.
 5. Add the deflate decoder, as the first component-only compressor.
 6. Measure the I-cache component for decoding from QSPI.
 7. Decide the bundle form (13.8).

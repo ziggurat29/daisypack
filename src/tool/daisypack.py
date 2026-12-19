@@ -528,6 +528,9 @@ class Memory:
     limit: int
     available: bool = True
     why: str = ""
+    # stub components a row loading into this range needs (a linked stub
+    # gets them only then: e.g. a RAM controller's or a bank clock's bring-up)
+    requires: list = field(default_factory=list)
 
 
 @dataclass
@@ -645,7 +648,8 @@ def _name_list(v, where):
     if not isinstance(v, list) or not all(isinstance(x, str) and x for x in v):
         raise DaisypackError(f"{where}: expected a list of component names")
     return list(v)
-_MEMORY_KEYS = {"kind", "start", "size", "limit", "available", "why"}
+_MEMORY_KEYS = {"kind", "start", "size", "limit", "available", "why",
+                "requires"}
 
 
 def _load_profile_dict(path, dirs, stack):
@@ -663,6 +667,8 @@ def _load_profile_dict(path, dirs, stack):
             _check_keys(d[tbl], keys, f"{where} [{tbl}]")
     for mname, m in d.get("memory", {}).items():
         _check_keys(m, _MEMORY_KEYS, f"{where} [memory.{mname}]")
+        if "requires" in m:
+            _name_list(m["requires"], f"{where} [memory.{mname}] requires")
     # `stub` is a prebuilt stub ELF (a string), or a table ([stub.params])
     # for a stub linked from `stub_library`
     if isinstance(d.get("stub"), str):
@@ -726,8 +732,12 @@ def _build_profile(d, name, path):
         limit = m.get("limit", m["start"] + m["size"])
         if not _is_int(limit) or not (m["start"] < limit <= m["start"] + m["size"]):
             raise DaisypackError(f"{mw}: limit must be in (start, start+size]")
+        if m.get("requires") and m["kind"] != "ram":
+            raise DaisypackError(f"{mw}: requires applies only to RAM ranges "
+                                 f"(rows load into RAM)")
         memory[mname] = Memory(mname, m["kind"], m["start"], m["size"], limit,
-                               bool(m.get("available", True)), m.get("why", ""))
+                               bool(m.get("available", True)), m.get("why", ""),
+                               list(m.get("requires", [])))
     r = d["region"]
     if not (_is_int(r.get("start")) and _is_int(r.get("limit")) and
             r["start"] < r["limit"]):
@@ -1664,6 +1674,9 @@ class StubRequest:
     params: dict = field(default_factory=dict)       # name -> (value, source)
     methods: set = None    # storage method ids the rows use; None: unknown
     name: str = ""         # names the stub in its id (e.g. the profile)
+    # components the rows' destinations require ([memory.X] requires):
+    # name -> why
+    needs: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -1855,6 +1868,8 @@ class _Linker:
             if self.unused_decoder(n):
                 continue
             self.want(n, "profile")
+        for n, why in self.req.needs.items():
+            self.want(n, why)   # refuses a removed one
         for n in self.req.add:
             self.want(n, "added")
         head = self.comps["head"]
@@ -2587,6 +2602,21 @@ def methods_used(elf, config):
     in-place row): what the stub linker needs to prune decoders. Raises the
     same config/input errors plan() would."""
     return {_METHOD_IDS[r.method] for r in _plan_rows(elf, config)[4]}
+
+
+def stub_needs(elf, config):
+    """The components the rows' destinations require (a profile's
+    [memory.X] requires), as name -> why, in row order. Verify-only rows of
+    in-place sections load nothing and need nothing."""
+    out = {}
+    for r in _plan_rows(elf, config)[4]:
+        if r.method == "xip":
+            continue
+        rng = _find_range(config.profile, r.lma, r.lma + r.size)
+        for n in (rng.requires if rng else []):
+            out.setdefault(n, f"required by [memory.{rng.name}], which row "
+                              f"{' '.join(r.names)} loads into")
+    return out
 
 
 def _plan_rows(elf, config):
@@ -3525,7 +3555,8 @@ def stub_request(config, elf, args):
     add = list(config.stub_add) + list(getattr(args, "stub_add", None) or [])
     remove = list(config.stub_remove) + list(getattr(args, "stub_remove", None) or [])
     return StubRequest(list(prof.components), add, remove, params,
-                       methods_used(elf, config), prof.name)
+                       methods_used(elf, config), prof.name,
+                       stub_needs(elf, config))
 
 
 def link_options(args):
@@ -3573,7 +3604,13 @@ def resolve_stub(config, elf, args=None, dry_run=False):
                                  f"stub_library)")
         if config.profile.stub is None:
             raise DaisypackError(f"profile {config.profile.name}: no stub")
-        return load_stub(config.profile, dry_run)
+        st = load_stub(config.profile, dry_run)
+        # A prebuilt stub's component list is not recorded in it, so what the
+        # rows' destinations require cannot be checked: say so, loudly.
+        for n, why in stub_needs(elf, config).items():
+            st.warnings.append(f"the rows need stub component {n} ({why}); "
+                               f"a prebuilt stub cannot be checked for it")
+        return st
     if not lib_path.is_file():
         if not dry_run:
             raise DaisypackError(f"stub library {lib_path} not found "

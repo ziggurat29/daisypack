@@ -67,6 +67,7 @@
  *            00500  ordinary work
  *            00900  timing start
  *   bringup  00500  ordinary work
+ *            00600  RAM controller bring-up (after the bank clocks of 00500)
  *   handoff  00500  ordinary work
  *            00900  timing capture, near the end
  *            99999  RESERVED for the cache maintenance, which must be last:
@@ -94,6 +95,7 @@
 #define DP_ORD_ENTRY_WORK 00500
 #define DP_ORD_ENTRY_TIMING 00900
 #define DP_ORD_BRINGUP_WORK 00500
+#define DP_ORD_BRINGUP_SDRAM 00600
 #define DP_ORD_HANDOFF_WORK 00500
 #define DP_ORD_HANDOFF_TIMING 00900
 #define DP_ORD_HANDOFF_CACHE 99999

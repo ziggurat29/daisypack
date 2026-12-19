@@ -54,8 +54,10 @@ why = "holds libDaisy boot_info"
 kind = "ram"
 start = 0xC0000000
 size = 0x4000000
-available = false
-why = "this profile's stub does not bring up the FMC/SDRAM"
+# Rows may load here; the stub then links ds_sdram_16mx32, which brings up the
+# FMC and the board's 16M x 32 SDRAM (NOTES.md section 10). Apps with no row
+# here do not pay for it. A board with another class of chip names its own.
+requires = ["ds_sdram_16mx32"]
 
 [memory.flash]
 kind = "nv"

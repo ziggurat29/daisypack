@@ -93,8 +93,9 @@ def test_write_hex_outside_region(tmp_path):
 def test_cases():
     cases = rt.all_cases()
     names = [c.name for c in cases]
-    assert len(names) == len(set(names)) == 18
+    assert len(names) == len(set(names)) == 22
     for prof in ("stock-bl", "no-bl"):
+        assert f"sdram-{prof}" in names and f"sdram-reinit-{prof}" in names
         for layout in ("ram", "mixed"):
             for t in ("", "-timing"):
                 assert f"{layout}-{prof}{t}" in names
@@ -129,14 +130,16 @@ def test_cases():
 
 def test_case_stub_components_match_variants_mk():
     """A case's linked stub (profile components, plus `add`, less `remove`)
-    is meant to have the component set of its ld variant."""
+    (plus the `needs`: components that arrive by a RAM range's `requires`,
+    not by `add`) is meant to have the component set of its ld variant."""
     import stubvariants as sv
     ld = {n: set(comps) for n, comps, _ in sv.variants()}
     base = {"no-bl": {"ds_d2sram_clock", "ds_boot_info", "ds_fpu_enable",
                       "ds_fail_blink", "ds_cache_handoff"},
             "stock-bl": {"ds_d2sram_clock", "ds_fail_dfu", "ds_cache_handoff"}}
     for c in rt.all_cases():
-        linked = (base[c.profile] | set(c.add)) - set(c.remove)
+        assert not set(c.needs) & set(c.add), c.name
+        linked = (base[c.profile] | set(c.add) | set(c.needs)) - set(c.remove)
         want = {x for x in ld[c.variant] if x.startswith("ds_")}
         # helpers (ds_bkp, ds_cache_util, ds_ccr_now) are pulled in by symbol
         # in a linked stub, and the variant lists them
@@ -240,6 +243,26 @@ def test_poison_addrs():
                             (0x30000009, 3)]) == \
         [0x30000000, 0x30000008, 0x30002000, 0x30002BB8]
     assert rt.poison_addrs([]) == []
+    # SDRAM rows are never poisoned from the debugger: the FMC is off
+    assert rt.poison_addrs([(0xC0000000, 6144), (0xC3FFE890, 6000),
+                            (0x20008000, 16)]) == [0x20008000, 0x2000800C]
+
+
+@pytest.mark.parametrize("name", ["sdram-no-bl", "sdram-stock-bl",
+                                  "sdram-reinit-no-bl", "sdram-reinit-stock-bl"])
+def test_sdram_cases_needs_match_the_packer(name):
+    """A case's declared `needs` are what the packer computes from the app's
+    rows and the profile's [memory.X] requires, and a linked stub gets them
+    without a --stub-add."""
+    c = next(c for c in rt.all_cases() if c.name == name)
+    assert c.needs == ("ds_sdram_16mx32",) and c.add == ()
+    assert c.layout.startswith("sdram") and c.variant.endswith("-sdram")
+    app = ROOT / c.app
+    if not app.is_file():
+        pytest.skip(f"{c.app} not built")
+    cfg = dp.load_config(ROOT / c.config, [ROOT / rt.PROFILE_DIR])
+    assert set(dp.stub_needs(dp.read_elf(app), cfg)) == set(c.needs)
+    assert "--stub-add" not in rt.stub_args(c, [])[0]
 
 
 def test_ram_rows_skips_in_place(tmp_path):
@@ -398,7 +421,7 @@ def test_dry_run_commands(monkeypatch, tmp_path, no_subprocess, capsys):
     n = len(rt.all_cases())
     nbl = sum(c.profile == "no-bl" for c in rt.all_cases())
     nst = n - nbl
-    assert (n, nbl, nst) == (18, 10, 8)
+    assert (n, nbl, nst) == (22, 12, 10)
     res = [rt.run_case(c, r, bl, False) for c in rt.all_cases()]
     assert [x.status for x in res] == ["DRY"] * n
     cli = [ln for ln in r.log if "STM32_Programmer_CLI" in ln]

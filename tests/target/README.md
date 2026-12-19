@@ -39,6 +39,8 @@ The cases, for each profile (`no-bl` first, then `stock-bl`):
 | `ram-<p>`, `mixed-<p>` | `ram`, `mixed` | the profile's stub | app passes |
 | `ram-<p>-timing`, `mixed-<p>-timing` | `ram`, `mixed` | plus `ds_timing` | app passes; cycle count shown |
 | `regions-<p>` | `regions` | the profile's stub | app passes |
+| `sdram-<p>` | `sdram` | the profile's stub plus `ds_sdram_16mx32` (linked because a row loads into SDRAM; the prebuilt variant is `-sdram`) | app passes |
+| `sdram-reinit-<p>` | `sdram-reinit` | as `sdram-<p>` | app passes; it initialised the SDRAM again and checked again |
 | `simlc-ram-<p>`, `simlc-mixed-<p>` | `ram`, `mixed` | plus `ds_timing`, `ds_sim_launcher_caches` | app passes |
 | `nomaint-ram-no-bl` | `ram` | `ds_nomaint` in place of `ds_cache_handoff` and `ds_ccr_now`, plus the `simlc` components | app must NOT pass (negative control) |
 | `nomaint-mixed-no-bl` | `mixed` | as above | app passes |
@@ -57,6 +59,29 @@ The layouts are described in `tests/apps/selftest/selftest.c`:
   row each start at an odd address and have an odd size. The app checks each
   row by CRC-32 (or all zero), and reports a different check number for
   each. `gen_tables.py` lists the rows.
+
+- `sdram`: code runs in place, and rows load into the 64 MiB SDRAM at
+  `0xC0000000`: an LZ4 row at its first byte, a stored row, an LZ4 row at an
+  odd address with an odd size, a 1 MiB zero-filled row, and an LZ4 row ending
+  on the last byte (`0xC3FFFFFF`); one more row is in DTCM. Checks 19 to 24.
+  The SDRAM is Device memory (MPU off): the app uses only byte and aligned
+  word accesses (`-mno-unaligned-access`).
+- `sdram-reinit`: the same, and after the first pass the app initialises the
+  SDRAM again, at register level, as an app would, and runs the SDRAM checks
+  a second time. A failure only in that second pass is reported as check
+  100 + n. This is the experiment for whether a re-initialisation keeps what
+  the stub loaded.
+
+The runner never poisons SDRAM rows: the FMC is off before the reset (so the
+debugger cannot reach the SDRAM), and unrefreshed SDRAM can keep its data for
+seconds anyway. So the sdram apps poison their own rows: after their checks
+pass, and before writing the verdict, each row's first, last and (4 KiB or
+more) middle four bytes are overwritten with `0xDEADBEEF`; the next run
+starts from that, and a stub that skips a row cannot pass on stale data. (A
+host test, `test_sdram_cases_needs_match_the_packer`, ties the cases'
+declared extra component, `needs`, to what the packer computes.) The `stock-bl`
+sdram cases take 5 to 6 s to a verdict: the DFU window, then the stub and the
+app running uncached from QSPI over a 1 MiB zero row.
 
 The `simlc` cases run the experiment stubs of `variants.mk`, which fake a
 launcher that left both caches on (`ds_sim_launcher_caches`; see

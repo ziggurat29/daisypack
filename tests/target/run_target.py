@@ -51,6 +51,10 @@ RCC_AHB4ENR_BKPRAMEN = 1 << 28
 PWR_CR1 = 0x58024800
 PWR_CR1_DBP = 1 << 8
 D2_SRAM = (0x30000000, 0x30048000)    # [start, end) of D2 SRAM1..3
+# The SDRAM: the FMC is off at reset, so the debugger cannot reach it before
+# the stub has brought it up. Rows there are never poisoned from here; the
+# app poisons them itself after a pass (selftest.c).
+SDRAM = (0xC0000000, 0xC4000000)
 
 BOOT_VERSION_V6_1 = 3             # what ds_boot_info writes (libDaisy's boot_info)
 BOOT_STATUS_INVALID = 0
@@ -110,7 +114,7 @@ class RunnerError(Exception):
 class Case:
     name: str
     profile: str     # key of PROFILES
-    layout: str      # "ram", "mixed" or "regions"
+    layout: str      # "ram", "mixed", "regions", "sdram" or "sdram-reinit"
     suffix: str = ""  # the stub variant is daisy-seed-<profile><suffix> (a
     #                   prebuilt ld variant, see variants.mk)
     # The same stub, linked by the packer (--linked glue|table): the
@@ -124,6 +128,11 @@ class Case:
     # "no_pass": negative control, the app must NOT pass
     expect: str = "pass"
     what: str = ""    # what the case is for, for --list
+    # Components a linked stub gets without being asked, because rows load
+    # into a RAM range that requires them ([memory.X] requires): not passed
+    # as --stub-add, but part of the variant's component set. (A prebuilt
+    # variant has to name them itself: the packer can only warn.)
+    needs: tuple = ()
 
     @property
     def timing(self):
@@ -180,6 +189,14 @@ def all_cases():
                                 ("ds_timing",) if timing else ()))
         out.append(Case(f"regions-{prof}", prof, "regions",
                         what="rows in every RAM, at RAM edges, odd, zero-filled"))
+        # rows in the SDRAM: the stub brings up the FMC (ds_sdram_16mx32, which the
+        # profile's [memory.sdram] requires)
+        out.append(Case(f"sdram-{prof}", prof, "sdram", "-sdram", needs=("ds_sdram_16mx32",),
+                        what="rows in SDRAM: lz4, stored, odd, 1 MiB zero, last byte"))
+        out.append(Case(f"sdram-reinit-{prof}", prof, "sdram-reinit", "-sdram",
+                        needs=("ds_sdram_16mx32",),
+                        what="as sdram, then the app initialises the SDRAM again "
+                             "and checks again"))
         # a launcher that left the caches on (ds_sim_launcher_caches)
         for layout in ("ram", "mixed"):
             out.append(Case(f"simlc-{layout}-{prof}", prof, layout, "-simlc", SIMLC,
@@ -304,9 +321,12 @@ def poison_addrs(rows):
     """Sorted, distinct word addresses to overwrite with POISON: for each
     row the aligned word holding its first byte and the one holding its last
     byte (so an odd start or end is covered, and the bytes around it are
-    poisoned too), and for a large row one in the middle."""
+    poisoned too), and for a large row one in the middle. Rows in the SDRAM
+    are left out: the FMC is off before the reset."""
     out = set()
     for addr, size in rows:
+        if SDRAM[0] <= addr < SDRAM[1]:
+            continue
         out.add(addr & ~3)
         out.add((addr + size - 1) & ~3)
         if size >= POISON_MIDDLE_MIN:

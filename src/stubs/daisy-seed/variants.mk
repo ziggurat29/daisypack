@@ -22,7 +22,7 @@ VARIANTS := daisy-seed-stock-bl daisy-seed-no-bl daisy-seed-stock-bl-timing dais
 
 # Experiment variants: named by no profile. For measurements with pack
 # --stub (see NOTES.md).
-EXPERIMENTS := daisy-seed-stock-bl-probe daisy-seed-stock-bl-ic daisy-seed-stock-bl-icdc daisy-seed-no-bl-probe daisy-seed-no-bl-ic daisy-seed-no-bl-icdc daisy-seed-stock-bl-simlc daisy-seed-no-bl-simlc daisy-seed-stock-bl-icdc-simlc daisy-seed-no-bl-simlc-nomaint
+EXPERIMENTS := daisy-seed-stock-bl-probe daisy-seed-stock-bl-ic daisy-seed-stock-bl-icdc daisy-seed-no-bl-probe daisy-seed-no-bl-ic daisy-seed-no-bl-icdc daisy-seed-stock-bl-simlc daisy-seed-no-bl-simlc daisy-seed-stock-bl-icdc-simlc daisy-seed-no-bl-simlc-nomaint daisy-seed-stock-bl-sdram daisy-seed-no-bl-sdram
 
 # The generic components every ld-built stub has (stub-flags.mk's
 # STUB_COMMON_SRCS), with the table dispatch.
@@ -54,6 +54,11 @@ COMPS_daisy-seed-stock-bl-icdc-simlc := $(STOCK) $(MAINT_CE) ds_timing ds_sim_la
 # No cache maintenance at all: ds_nomaint stands in for ds_cache_handoff so
 # that the failure path's ds_dcache_clean_all does not pull it back.
 COMPS_daisy-seed-no-bl-simlc-nomaint := $(NOBL) ds_nomaint ds_timing ds_sim_launcher_caches
+
+# The shipped variants plus ds_sdram_16mx32: what a linked stub gets when a row loads
+# into SDRAM (the profiles' [memory.sdram] requires), for prebuilt-stub tests
+COMPS_daisy-seed-stock-bl-sdram := $(STOCK) $(MAINT) ds_sdram_16mx32
+COMPS_daisy-seed-no-bl-sdram := $(NOBL) $(MAINT) ds_sdram_16mx32
 
 # The -ic variants turn on the I-cache only.
 PARAMS_daisy-seed-stock-bl-ic := ds_cache_dc=0

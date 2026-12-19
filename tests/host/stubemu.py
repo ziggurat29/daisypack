@@ -36,10 +36,18 @@ ITCM = (0x00000000, 0x10000)
 D2_SRAM = (0x30000000, 0x48000)
 BKP_SRAM = (0x38800000, 0x1000)
 INT_FLASH = (0x08000000, 0x20000)
-REG_PAGES = (0x58020000,   # GPIOC
+# The SDRAM, 64 MiB, mapped as plain RAM; only its first 2 MiB and last 64 KiB
+# are filled (the Daisy self-test's rows are there), so as not to write 64 MiB
+# on every reset of the shared emulator.
+SDRAM = (0xC0000000, 0x4000000)
+SDRAM_FILLED = ((0xC0000000, 0x200000), (0xC4000000 - 0x10000, 0x10000))
+REG_PAGES = (0x58020000,   # GPIOA..D (GPIOC at 0x58020800)
+             0x58021000,   # GPIOE..H
+             0x58022000,   # GPIOI
              0x58024000,   # RCC (AHB4ENR at 0x580244E0) and PWR (CR1, 0x58024800)
+             0x52004000,   # FMC (SDRAM registers at +0x140; SDSR reads 0: not busy)
              0xE0001000)   # DWT
-FILLED = (RAM1, RAM2, ITCM, D2_SRAM, BKP_SRAM)
+FILLED = (RAM1, RAM2, ITCM, D2_SRAM, BKP_SRAM) + SDRAM_FILLED
 
 
 def read_elf_symbols(path):
@@ -110,7 +118,7 @@ class Emu:
         self.uc.mem_map(*RAM1)
         self.uc.mem_map(*RAM2)
         self.uc.mem_map(SCS, PAGE)
-        for base, size in (ITCM, D2_SRAM, BKP_SRAM, INT_FLASH):
+        for base, size in (ITCM, D2_SRAM, BKP_SRAM, INT_FLASH, SDRAM):
             self.uc.mem_map(base, size)
         for base in REG_PAGES:
             self.uc.mem_map(base, PAGE)

@@ -12,7 +12,9 @@ Claims are marked as in the design doc: **[verified]**, **[decided]**,
 
 - **RAM destinations:** AXI SRAM (`0x24000000`, 512 KB), ITCM
   (`0x00000000`, 64 KB), DTCM (`0x20000000`, 128 KB), D2 SRAM
-  (`0x30000000`), D3 SRAM (`0x38000000`). SDRAM later (section 5).
+  (`0x30000000`), D3 SRAM (`0x38000000`), and the 64 MB SDRAM at
+  `0xC0000000` (section 10; the stub brings it up only when a row loads
+  there).
 - **Non-volatile:**
   - internal flash at `0x08000000`, 128 KB;
   - QSPI at `0x90000000`, 8 MB, but usable only up to the QSPI limit
@@ -100,9 +102,11 @@ These are deferred until needed and tested on hardware:
 - **`daisy-seed-no-bl-qspi`** (working name). The stub runs from internal
   flash, and its bring-up hook initialises QSPI memory-mapped mode, so that
   payloads and XIP assets can live in QSPI with no bootloader.
-- **An SDRAM destination.** The bring-up hook starts the FMC and SDRAM.
-  libDaisy's own SDRAM init then runs again on live hardware **[open: check
-  that this is harmless]**.
+- ~~An SDRAM destination~~ **Built 2026-12-19**: section 10. Whether
+  libDaisy's own SDRAM init, run again on live hardware, is harmless is
+  answered there by the `sdram-reinit` cases (register-level re-initialisation
+  by an app): **harmless [measured 2026-12-19]**, section 10. libDaisy's
+  code itself has not been tried.
 
 ## 6. QSPI usable limit **[decided]**
 
@@ -293,6 +297,7 @@ keys, roles, the rule for multiply defined symbols) is documented in
 |---|---|---|---|
 | `ds_bkp` | none (helper `ds_bkp_enable`) | | |
 | `ds_d2sram_clock` | bringup 500 | | |
+| `ds_sdram_16mx32` | bringup 600 | | none (every value is a constant); linked only when a row loads into SDRAM (section 10) |
 | `ds_cache_util` | none (helpers `ds_dcache_setway`, `ds_caches_on`) | | |
 | `ds_cache_handoff` (`role=cache-maintenance`) | handoff 99999 | `ds_dcache_clean_all` (default) | |
 | `ds_nomaint` (test only) | none | `ds_dcache_clean_all` | |
@@ -322,12 +327,13 @@ Variants (component lists; the generic ones, `ds_bkp`, `ds_d2sram_clock` and
 | `-ic`, `-icdc` | | `ds_cache_handoff`, `ds_cache_enable` (in place of `ds_ccr_now`) | `ds_timing`; `-ic` has `ds_cache_dc` = 0 |
 | `-simlc` | | | `ds_timing`, `ds_sim_launcher_caches` |
 | `daisy-seed-no-bl-simlc-nomaint` | as no-bl | `ds_nomaint` in place of `ds_cache_handoff` and `ds_ccr_now` | `ds_timing`, `ds_sim_launcher_caches` |
+| `-sdram` (both hosts; experiments) | as the shipped variant | as above | `ds_sdram_16mx32`: what a linked stub gets when a row loads into SDRAM, as a prebuilt stub for the hardware cases |
 
 **Order of operations**, each phase a table in sort-key order:
 
 - entry: `ds_sim_launcher_caches` (100), `ds_probe` (110), `ds_cache_enable`
   (200), `ds_timing` (900);
-- bring-up: `ds_d2sram_clock` (500);
+- bring-up: `ds_d2sram_clock` (500), `ds_sdram_16mx32` (600, only when linked);
 - hand-off: `ds_boot_info` (500), `ds_fpu_enable` (510), `ds_timing` (900),
   `ds_cache_handoff` (99999). (`ds_fpu_enable` was 500 and came after
   `ds_boot_info` by name only; check-library refuses that, so it is 510: the
@@ -388,3 +394,109 @@ four shipped compositions in the order of the table above:
 | one source with `#ifdef`s (before the split) | 1008, 1124, 1084, 1184 |
 | components linked by `ld` (end of stage A) | 1164, 1340, 1248, 1424 |
 | components linked by the packer (now) | 1036, 1172, 1124, 1252 |
+
+## 10. SDRAM (`ds_sdram_16mx32`) **[built 2026-12-19]**
+
+Rows can load into the 64 MB SDRAM at `0xC0000000` (size `0x4000000`). Both
+profiles declare `[memory.sdram]` available with `requires = ["ds_sdram_16mx32"]`:
+the packer links the component only when some row loads into that range, so
+an app with no row there pays nothing (with a prebuilt `--stub` it can only
+warn; the `-sdram` variants of `variants.mk` have the component).
+
+**Why the name.** An SDRAM bring-up is board-specific: the pins are the
+board's wiring, and the geometry, CAS latency, refresh and timings are the
+chip's. The component is named for the class of chip it drives, a 16M x 32
+SDR SDRAM (4 banks, 13 row and 9 column address bits, CAS 3, 8192 refreshes
+in 64 ms, datasheet minimums within the counts below at 100 MHz), not one
+part number, because more than one part fits:
+- IS42SM32160E-6 (ISSI): fitted on the board tested **[hardware]**;
+- AS4C16M32MSA-6 (Alliance): the part the vendor library names **[on paper:
+  same geometry, CAS and refresh; its tRAS 48 ns and tRC 60 ns, as the vendor
+  library quotes them, fit; the rest not checked]**.
+
+A Daisy fitted with a chip outside that class needs a new component, and the
+board's profile names it in `[memory.sdram] requires`. Splitting the FMC
+controller sequence from the pin table and timings (parameters) is left
+until a second H7 board with SDRAM appears: parameters cost bytes.
+
+**What the launcher leaves [measured on the board].** After the stock
+bootloader hands over, `RCC_AHB3ENR` is `0x4000` (QSPI only; the FMC clock,
+bit 12, is off) and every FMC register reads 0. With no bootloader it is the
+reset state. Either way the core runs on HSI 64 MHz with the prescalers at
+reset (HCLK 64 MHz), the PLLs off, and the FMC kernel clock at its reset
+source, HCLK. So SDCLK, at HCLK/2, is 32 MHz. **The component assumes this**;
+it does not read the clock tree.
+
+**Sequence** (our own register-level code, in the bring-up phase after the D2
+clocks; every value is a compile-time constant):
+1. `RCC_AHB3ENR` FMCEN (bit 12); `RCC_AHB4ENR` GPIOC..GPIOI (bits 2..8); read
+   back.
+2. FMC pins to AF12, push-pull, very high speed, no pull (the last two are the
+   reset state), from a table of one 16-bit pin mask per port:
+   C:0; D:0,1,8,9,10,14,15; E:0,1,7..15; F:0..5,11..15; G:0,1,2,4,5,8,15;
+   H:2,3,5,8..15; I:0..7,9,10. The write enable is on PC0 on some board
+   revisions and on PH5 on others (both are SDNWE); both are configured, as
+   the vendor library does.
+3. `FMC_BCR1` FMCEN (bit 31): on the H7 the whole FMC is off until it is set.
+4. `FMC_SDCR1` = `0x19E9`: 9 column bits, 13 row bits, 32-bit bus, 4 banks,
+   CAS 3, no write protection, SDCLK = HCLK/2, read burst on, no read pipe.
+   `FMC_SDTR1` = `0x02227591`: the fields are cycles minus one; in cycles
+   TMRD 2, TXSR 10, TRAS 6, TRC 8, TWR 3, TRP 3, TRCD 3.
+5. Commands through `FMC_SDCMR` (bank 1), waiting for `FMC_SDSR` BUSY to clear
+   before each: clock configuration enable; a counted delay (8192 iterations,
+   over 100 us at 64 MHz even at one cycle an iteration); precharge all;
+   auto-refresh x8; load mode register `0x232` (burst length 4, sequential,
+   CAS 3, single-location write burst); then `FMC_SDRTR` COUNT = 230.
+
+**Where the numbers come from.** The fitted part is an IS42SM32160E-6 (tRP =
+tRCD = 18 ns, tWR 15 ns, tRAS 42 ns, tRC 60 ns). The timings are chosen to be
+legal at 100 MHz SDCLK (10 ns), not only at 32 MHz, so that they stay legal
+if an app raises the clock without initialising the SDRAM again; they also
+satisfy RM0433's TWR >= TRAS - TRCD and TWR >= TRC - TRCD - TRP, and TWR is not
+above TRCD (so no tRCD clamp). The refresh count is 64 ms / 8192 rows x
+32 MHz = 250, less the 20 clocks RM0433 asks for: 230. If an app later raises
+SDCLK without reprogramming it, refresh only becomes more frequent, which is
+safe.
+
+**Device memory.** With the MPU off, `0xC0000000` is Device memory in the
+ARMv7-M default map: unaligned accesses fault, and it is not cached. The
+stub's decoders use bytes or aligned words, so that is fine; a host test
+(`test_sdram_access_is_device_safe`) watches for any unaligned halfword or
+word access to SDRAM in the emulator. The self-test app is built with
+`-mno-unaligned-access` for the sdram layouts and uses bytes (and aligned
+words for its 1 MiB zero check). An app that turns the caches on must set up
+the MPU for this range itself.
+
+**Size.** `ds_sdram_16mx32` is 294 B, stack 32 B. A linked stub with LZ4, stored and
+zero rows grows from 1068 to 1376 B (stock-bl) and from 1208 to 1512 B
+(no-bl): the component plus its hook-table entry and literal pool. The
+prebuilt `-sdram` variants are 1500 and 1628 B.
+
+**Self-test.** The `sdram` layout has an LZ4 row at the first byte of SDRAM,
+a stored row, an LZ4 row at an odd address with an odd size, a 1 MiB
+zero-filled row, an LZ4 row ending on the last byte (`0xC3FFFFFF`), and one
+row in DTCM (checks 19 to 24). The runner cannot poison SDRAM before the reset
+(the FMC is off, and unrefreshed SDRAM can hold data for seconds), so the app
+overwrites the first, last and (for rows of 4 KiB or more) middle word of each
+SDRAM row with `0xDEADBEEF` after its checks pass, and the next run starts
+from poison. The `sdram-reinit` layout then initialises the SDRAM again at
+register level, as an app would, and checks again; a failure only in that
+second pass is reported as 100 + the check number. Cases: `sdram-<host>` and
+`sdram-reinit-<host>` (`tests/target/README.md`).
+
+**Timing of the stock-bl cases.** The verdict takes 5 to 6 s after reset
+with the stock bootloader (2 s of it the DFU window): the stub and the app run
+from QSPI with the caches off, and the 1 MiB zero row is filled and checked
+once each. (Bytewise, the check alone took several seconds more; the app
+reads that row as aligned words.)
+
+**Re-initialising live SDRAM [measured 2026-12-19].** An app that runs the
+full initialisation again keeps what the stub loaded. The `sdram-reinit`
+cases pass on both hosts, in every link mode (glue, table, prebuilt, and
+through unpack): after the second initialisation (SDCR1 and SDTR1 rewritten,
+clock configuration enable, delay, precharge all, auto-refresh, load mode
+register, refresh rate) every SDRAM row still checks. This fits the
+datasheet: none of those commands touches the array's contents, and the
+precharge only closes open rows. Not tried: libDaisy's own code, which does
+the same sequence through the HAL (its timings and refresh count differ,
+which does not matter to the contents).

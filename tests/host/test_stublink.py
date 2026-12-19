@@ -651,6 +651,91 @@ def test_pack_unsafe_flag(tmp_path):
     assert "WARNING  NO CACHE MAINTENANCE" in r.stdout
 
 
+# ---------------------------------------------------------------------------
+# [memory.X] requires: a row loading into the range pulls components in
+
+def test_range_requires_pulls_the_component(tmp_path):
+    for host in ("no-bl", "stock-bl"):
+        r, _ = pack(tmp_path, "sdram", host, "--dry-run")
+        assert "ds_sdram_16mx32" in r.stdout
+        assert ("required by [memory.sdram], which row .r_sd_lz4 loads into"
+                in r.stdout), r.stdout
+        assert "sdram_up (ds_sdram_16mx32 00600)" in r.stdout      # after d2sram_clock
+
+
+def test_range_requires_not_linked_without_a_row_there(tmp_path):
+    for layout in ("mixed", "regions"):
+        r, _ = pack(tmp_path, layout, "no-bl", "--dry-run")
+        assert "ds_sdram_16mx32" not in r.stdout and "sdram_up" not in r.stdout, r.stdout
+
+
+def test_range_requires_cannot_be_removed(tmp_path):
+    r, _ = pack(tmp_path, "sdram", "no-bl", "--stub-remove", "ds_sdram_16mx32", ok=False)
+    assert r.returncode == 1
+    assert ("stub component ds_sdram_16mx32 was removed, but it is required by "
+            "[memory.sdram], which row .r_sd_lz4 loads into") in r.stderr
+
+
+def write_profile(tmp_path, body):
+    need(sv.ARCHIVE)
+    p = tmp_path / "p.toml"
+    p.write_text('extends = "daisy-seed-no-bl"\n'
+                 f'stub_library = "{sv.ARCHIVE.as_posix()}"\n' + body, encoding="utf-8")
+    cfg = tmp_path / "app.toml"
+    cfg.write_text((APP_CFG / "sdram-no-bl.toml").read_text(encoding="utf-8")
+                   .replace('profile = "daisy-seed-no-bl"', 'profile = "p.toml"'),
+                   encoding="utf-8")
+    return cfg
+
+
+def test_range_requires_on_an_nv_range_is_refused(tmp_path):
+    cfg = write_profile(tmp_path, '[memory.flash]\nrequires = ["ds_sdram_16mx32"]\n')
+    with pytest.raises(dp.DaisypackError,
+                       match=r"memory\.flash.*requires applies only to RAM ranges"):
+        dp.load_config(cfg, [PROFILE_DIR])
+
+
+def test_range_requires_unknown_component(tmp_path):
+    cfg = write_profile(tmp_path, '[memory.sdram]\nrequires = ["nope"]\n')
+    app = APPS / "selftest-sdram-no-bl.elf"
+    need(app)
+    r = subprocess.run([sys.executable, str(SCRIPT), "pack", str(app), "-c", str(cfg),
+                        "--profile-dir", str(PROFILE_DIR), "--dry-run"],
+                       capture_output=True, text=True, cwd=ROOT)
+    assert r.returncode == 1
+    assert "'nope'" in r.stderr and "is not in daisy-seed.a" in r.stderr, r.stderr
+
+
+def test_range_requires_with_a_prebuilt_stub_warns(tmp_path):
+    app = APPS / "selftest-sdram-no-bl.elf"
+    stub = sv.stub_elf("daisy-seed-no-bl")
+    need(app, stub)
+    r = subprocess.run([sys.executable, str(SCRIPT), "pack", str(app), "-c",
+                        str(APP_CFG / "sdram-no-bl.toml"), "--profile-dir",
+                        str(PROFILE_DIR), "--stub", str(stub), "-o",
+                        str(tmp_path / "o.elf")],
+                       capture_output=True, text=True, cwd=ROOT)
+    assert r.returncode == 0, r.stderr
+    assert ("warning    the rows need stub component ds_sdram_16mx32 (required by "
+            "[memory.sdram], which row .r_sd_lz4 loads into); a prebuilt stub "
+            "cannot be checked for it") in r.stdout
+    # the variant that has ds_sdram_16mx32 is the stub such a pack wants
+    r = subprocess.run([sys.executable, str(SCRIPT), "info", str(tmp_path / "o.elf")],
+                       capture_output=True, text=True, cwd=ROOT)
+    assert r.returncode == 0
+
+
+def test_profiles_require_sdram_and_variants_have_it():
+    for host in ("stock-bl", "no-bl"):
+        prof = dp.load_config(APP_CFG / f"sdram-{host}.toml", [PROFILE_DIR]).profile
+        assert prof.memory["sdram"].requires == ["ds_sdram_16mx32"]
+        assert not prof.memory["sdram"].why and prof.memory["sdram"].available
+    comps = {n: c for n, c, _ in sv.variants()}
+    for host in ("stock-bl", "no-bl"):
+        assert "ds_sdram_16mx32" in comps[f"daisy-seed-{host}-sdram"]
+        assert "ds_sdram_16mx32" not in comps[f"daisy-seed-{host}"]
+
+
 def test_pack_param_errors(tmp_path):
     r, _ = pack(tmp_path, "mixed", "stock-bl", "--stub-param", "ds_cache_ic=0", ok=False)
     assert r.returncode == 1 and "belongs to ds_cache_enable, which is not in" in r.stderr

@@ -36,18 +36,42 @@ GPIOC_MODER, GPIOC_BSRR = 0x58020800, 0x58020818
 DWT_CYCCNT = 0xE0001004
 
 REGION = {"stock-bl": 0x90040000, "no-bl": 0x08000000}
-LAYOUTS = ("ram", "mixed", "regions")
+LAYOUTS = ("ram", "mixed", "regions", "sdram", "sdram-reinit")
 VARIANTS = [(host, timing) for host in ("stock-bl", "no-bl")
             for timing in (False, True)]
+SDRAM = (0xC0000000, 0xC4000000)
 
 
-def vname(host, timing):
+def sdram_layout(layout):
+    return layout.startswith("sdram")
+
+
+def vname(host, timing, layout=""):
+    """The prebuilt variant: the sdram layouts need ds_sdram_16mx32, which is in the
+    -sdram variants (a linked stub gets it from the profile's `requires`)."""
+    if sdram_layout(layout):
+        if timing:
+            pytest.skip("no timing variant with ds_sdram_16mx32")
+        return f"daisy-seed-{host}-sdram"
     return f"daisy-seed-{host}" + ("-timing" if timing else "")
 
 
-def stub_elf(host, timing):
-    n = vname(host, timing)
+def stub_elf(host, timing, layout=""):
+    n = vname(host, timing, layout)
     return STUBS / n / f"{n}.elf"
+
+
+def with_poison(addr, data):
+    """The row's bytes as the sdram self-test leaves them after a pass: its
+    first, last and (4 KiB or more) middle four bytes overwritten with
+    0xDEADBEEF (selftest.c poison_sdram)."""
+    out = bytearray(data)
+    n = len(out)
+    spans = [0, n - 4] + ([n // 2] if n >= 4096 else [])
+    for s in spans:
+        for i in range(s, s + 4):
+            out[i] = (0xEF, 0xBE, 0xAD, 0xDE)[(addr + i) & 3]
+    return bytes(out)
 
 
 def app_elf(layout, host):
@@ -68,13 +92,13 @@ def pack(tmp_factory, layout, host, timing):
     """Pack the self-test app with the stub variant; returns the output path."""
     key = (layout, host, timing)
     if key not in _packed:
-        need(stub_elf(host, timing), app_elf(layout, host))
-        out = tmp_factory.mktemp("daisy") / f"{layout}-{vname(host, timing)}.elf"
+        need(stub_elf(host, timing, layout), app_elf(layout, host))
+        out = tmp_factory.mktemp("daisy") / f"{layout}-{vname(host, timing, layout)}.elf"
         r = subprocess.run(
             [sys.executable, str(SCRIPT), "pack", str(app_elf(layout, host)),
              "-c", str(APP_CFG / f"{layout}-{host}.toml"),
              "--profile-dir", str(PROFILE_DIR),
-             "--stub", str(stub_elf(host, timing)), "-o", str(out)],
+             "--stub", str(stub_elf(host, timing, layout)), "-o", str(out)],
             capture_output=True, text=True, cwd=ROOT)
         assert r.returncode == 0, r.stderr
         _packed[key] = out
@@ -171,15 +195,86 @@ def test_rows_loaded(tmp_path_factory, layout):
     for s in daisypack.loadable_sections(ie):
         if s.lma >= 0x08000000 and s.lma < 0x08020000:
             continue    # in place
-        assert bytes(emu.uc.mem_read(s.lma, s.size)) == \
-            bytes(ie.section_bytes(s)), s.name
+        want = bytes(ie.section_bytes(s))
+        if SDRAM[0] <= s.lma < SDRAM[1]:
+            want = with_poison(s.lma, want)    # the app poisons it after a pass
+        assert bytes(emu.uc.mem_read(s.lma, s.size)) == want, s.name
         checked += 1
     assert checked >= 3
     zeroed = [s for s in daisypack.nobits_sections(ie)
               if s.name == ".zero_buf" or s.name.startswith(".z_")]
-    assert len(zeroed) == {"ram": 0, "mixed": 1, "regions": 4}[layout]
+    assert len(zeroed) == {"ram": 0, "mixed": 1, "regions": 4, "sdram": 1,
+                           "sdram-reinit": 1}[layout]
     for zb in zeroed:
-        assert bytes(emu.uc.mem_read(zb.addr, zb.size)) == bytes(zb.size), zb.name
+        want = bytes(zb.size)
+        if SDRAM[0] <= zb.addr < SDRAM[1]:
+            want = with_poison(zb.addr, want)
+        assert bytes(emu.uc.mem_read(zb.addr, zb.size)) == want, zb.name
+
+
+# The FMC pins of the board (port letter -> pins), all AF12
+FMC_PINS = {"C": [0], "D": [0, 1, 8, 9, 10, 14, 15], "E": [0, 1] + list(range(7, 16)),
+            "F": list(range(0, 6)) + list(range(11, 16)),
+            "G": [0, 1, 2, 4, 5, 8, 15], "H": [2, 3, 5] + list(range(8, 16)),
+            "I": list(range(0, 8)) + [9, 10]}
+
+
+@pytest.mark.parametrize("host", ["stock-bl", "no-bl"])
+def test_sdram_bringup_registers(tmp_path_factory, host):
+    """What ds_sdram_16mx32 wrote (the MMIO is plain memory in the emulator, so this
+    is the values, not the hardware's response): clocks, pins, FMC enable,
+    the SDRAM control and timing words, the last command (load mode
+    register), and the refresh rate."""
+    out = pack(tmp_path_factory, "sdram", host, False)
+    emu = stubemu.Emu.get()
+    load_image(emu, out)
+    assert boot(emu, host, {"app": DIAG_APP}) == "app"
+    assert emu.word(0x580244D4) >> 12 & 1                       # FMC clock
+    assert emu.word(RCC_AHB4ENR) >> 2 & 0x7F == 0x7F           # GPIOC..I clocks
+    for i, (port, pins) in enumerate(FMC_PINS.items()):
+        base = 0x58020800 + 0x400 * i
+        assert chr(ord("C") + i) == port
+        moder = sum(2 << 2 * p for p in pins)
+        ospeed = sum(3 << 2 * p for p in pins)
+        afr = sum(0xC << 4 * (p & 7) for p in pins if p < 8), \
+            sum(0xC << 4 * (p & 7) for p in pins if p >= 8)
+        assert emu.word(base + 0x00) == moder, port
+        assert emu.word(base + 0x08) == ospeed, port
+        assert (emu.word(base + 0x20), emu.word(base + 0x24)) == afr, port
+    assert emu.word(0x52004000) >> 31 & 1                       # FMC enable
+    assert emu.word(0x52004140) == 0x19E9                       # SDCR1
+    assert emu.word(0x52004148) == 0x02227591                   # SDTR1
+    assert emu.word(0x52004150) == 0x46414                      # load mode register
+    assert emu.word(0x52004154) == 230 << 1                     # refresh rate
+
+
+@pytest.mark.parametrize("layout", ["sdram", "sdram-reinit"])
+@pytest.mark.parametrize("host", ["stock-bl", "no-bl"])
+def test_sdram_access_is_device_safe(tmp_path_factory, layout, host):
+    """The SDRAM is Device memory with the MPU off: an unaligned halfword or
+    word access to it faults on the chip. Neither the stub nor the app may
+    make one (the emulator would let it pass, so watch for it)."""
+    from unicorn import UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE
+    out = pack(tmp_path_factory, layout, host, False)
+    emu = stubemu.Emu.get()
+    load_image(emu, out)
+    bad, seen = [], [0]
+
+    def cb(_uc, _access, addr, size, _value, _user):
+        seen[0] += 1
+        if size > 1 and addr % size:
+            bad.append((addr, size))
+
+    hooks = [emu.uc.hook_add(t, cb, begin=SDRAM[0], end=SDRAM[1] - 1)
+             for t in (UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE)]
+    try:
+        assert boot(emu, host, {"app": DIAG_APP}) == "app"
+    finally:
+        for h in hooks:
+            emu.uc.hook_del(h)
+    assert emu.last_write == (DIAG_APP, APP_PASS)
+    assert seen[0] > 1000, "the SDRAM was hardly touched"
+    assert not bad, [(hex(a), n) for a, n in bad[:8]]
 
 
 # ---------------------------------------------------------------------------
