@@ -64,6 +64,11 @@ to use the tool.
   profile's `stub_library`.
   - `--stub-add COMP`, `--stub-remove COMP`: change the profile's list (also
     `[stub] add = [...]`, `remove = [...]` in the app config).
+  - Hand-off state: the profile's `[handoff]` table has `launcher_leaves` and
+    `needs` (lists of tags such as `fpu`). The pack fails when a need is
+    neither left by the launcher nor provided by a component of the stub. An
+    app config may replace the profile's list with `[stub] needs = [...]`
+    (`needs = []` for an app that does not use the FPU). Design 13.6a.
   - `--stub-param NAME=VALUE`: set a component parameter, if the component
     has any (for example `ds_cache_ic` and `ds_cache_dc` of `ds_cache_enable`;
     also `[stub.params]` in the profile or the app config; the command line

@@ -9,6 +9,7 @@ DP_COMP("version=1\n"
         "work=0\n"
         "leaves=backup SRAM enabled; libDaisy boot_info set to version v6_1, "
         "status INVALID\n"
+        "state=bkpsram-access, boot-info\n"
         "desc=write libDaisy's boot_info as the bootloader would\n");
 
 static void boot_info(void)

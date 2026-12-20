@@ -36,6 +36,10 @@
  *   params    comma list of parameter symbols: const volatile u32 with a
  *             default, in .rodata, which the packer may patch
  *   leaves    free text: what the component leaves changed for the app
+ *   state     optional comma list of short tags (a-z, 0-9, '-', starting
+ *             with a letter or digit) naming state the app inherits from the
+ *             stub, not transient state the stub restores. The packer checks
+ *             an app's declared needs against the tags (design 13.6a)
  *   desc      one line of text
  *   alt_decoder  1: a second decoder for a method that has an ordinary one.
  *             The packer never picks it by itself; a stub has it only when

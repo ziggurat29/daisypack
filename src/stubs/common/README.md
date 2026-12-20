@@ -91,8 +91,11 @@ newline-separated `key=value` lines in the non-loaded section
 `.daisypack.comp`, as NUL-terminated records; `stub.ld` discards it from the
 linked stub, and a stub builder reads it from the components' `.o` files. The
 keys are `name`, `version`, `phase`, `order`, `method`, `provides`, `default`,
-`requires`, `stack`, `work`, `params`, `leaves`, `desc` and `role`; each is
-described in `daisypack_comp.h`. `stack` is derived from `-fstack-usage`: the
+`requires`, `stack`, `work`, `params`, `leaves`, `state`, `desc`, `role` and
+`alt_decoder`; each is described in `daisypack_comp.h`. `state` is an
+optional comma list of tags (`^[a-z0-9][a-z0-9-]*$`) naming state the app
+inherits from the stub, for example `state=fpu`; `leaves` stays free text.
+The packer checks the app's `needs` against these tags. `stack` is derived from `-fstack-usage`: the
 frame of the component's function plus the deepest chain of frames below it.
 
 **Roles.** `role=cache-maintenance` marks the hand-off cache maintenance:

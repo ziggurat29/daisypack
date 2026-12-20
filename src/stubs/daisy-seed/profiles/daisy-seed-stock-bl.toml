@@ -16,6 +16,18 @@ vectors = "g_pfnVectors"              # default app-vectors symbol
 # says why each component is in.
 components = ["ds_d2sram_clock", "ds_fail_dfu", "ds_cache_handoff"]
 
+# Hand-off state, as short tags (design 13.6a). The packer checks that each
+# tag in `needs` is left by the launcher or set by a component of the stub.
+[handoff]
+# state the stock bootloader leaves set when it jumps to the app; measured
+# on v6.4 (NOTES.md section 4): CPACR 0x00F00000, RCC_AHB2ENR SRAM1..3 on,
+# backup SRAM clock on and PWR_CR1.DBP set
+launcher_leaves = ["fpu", "d2sram-clocks", "bkpsram-access"]
+# state an app on this profile needs at hand-off: libDaisy apps are built
+# hard-float, and their BOOT_SRAM/BOOT_QSPI startup skips SystemInit (which
+# is what would enable the FPU). An app's [stub] needs replaces this list.
+needs = ["fpu"]
+
 [memory.itcm]
 kind = "ram"
 start = 0x00000000

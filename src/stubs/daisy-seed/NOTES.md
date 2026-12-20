@@ -96,6 +96,24 @@ loop, good to perhaps 30%, since the clocks are the reset ones.
   before anything else (libDaisy apps have the handlers). The self-test app
   quiets them in a catch-all handler.
 
+**State the stock bootloader leaves (2026-12-20) [measured].** Bootloader
+v6.4, pin reset. The image in QSPI was a two-instruction `b .` loop, so the
+registers held what the bootloader left. They had been cleared by hand
+first.
+- `SCB->CPACR` 0x00F00000: the FPU has full access.
+- `RCC_AHB2ENR` 0xE0000000: the D2 SRAM1..3 clocks are on.
+- `RCC_AHB4ENR` 0x10000072 and `PWR_CR1` 0xF000C100: the backup SRAM clock
+  is on and DBP is set. GPIOB, E, F and G are on too.
+- `RCC_AHB3ENR` 0x4000: QSPI on.
+- DEMCR and DWT_CTRL 0, the MPU off, CCR 0x00040200 (caches off).
+- SysTick running with its interrupt (CTRL 0x00010007), NVIC line 92 enabled,
+  VTOR 0x90040000, PRIMASK 0.
+
+The stock-bl profile's `[handoff] launcher_leaves` is
+`["fpu", "d2sram-clocks", "bkpsram-access"]` from this. So on stock-bl,
+`ds_d2sram_clock` repeats what the bootloader did. It stays in the profile
+because only v6.4 was measured, and it costs 28 B.
+
 ## 5. Later profiles **[open]**
 
 These are deferred until needed and tested on hardware:

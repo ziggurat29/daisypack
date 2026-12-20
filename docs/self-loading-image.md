@@ -256,6 +256,10 @@ override (and a profile may still name with `stub = "<profile>.elf"`).
   - **Where the stub comes from:** `stub_library = "<platform>.a"` and the
     `components` list (13.4), or, for a prebuilt stub, `stub = "<profile>.elf"`.
     The two are exclusive.
+  - **Hand-off state.** An optional `[handoff]` table with two lists of
+    tags: `launcher_leaves` (state the launcher already leaves set when it
+    jumps) and `needs` (state an app on this profile needs at hand-off).
+    See 13.6a.
 
 The stub's hooks are:
   - *entry*, first thing after reset: may decide the image is already
@@ -1022,7 +1026,8 @@ The keys:
   `-fstack-usage`; `work`: a decoder's work-area bytes;
 - `params`: the symbols the packer may patch (below);
 - `leaves`: free text, what the component leaves changed for the app, which
-  the report shows (13.6a); `desc`: one line of text;
+  the report shows (13.6a); `state`: optional comma list of short tags for
+  the state the app inherits from the stub (13.6a); `desc`: one line of text;
 - `role`: `cache-maintenance` (the hand-off cache maintenance) or `dispatch`
   (the table-walking dispatch functions, which the packer's linker replaces).
 
@@ -1215,7 +1220,7 @@ policies, chosen by the platform module, and overridable in the app config:
 have handlers for what it leaves running. `restore` with no bootloader,
 which there equals the reset state.
 
-### 13.6a The stub is transparent; deviations are declared **[proposed]**
+### 13.6a The stub is transparent; deviations are declared **[tags, launcher/needs and check built 2026-12-20; the rest proposed]**
 
 Interrupts are one case of a general rule. The app should start as if the
 launcher had jumped to it directly, so the stub leaves the processor state
@@ -1231,14 +1236,60 @@ What each piece of state gets:
   for example the cache enables or PRIMASK.
 - **Left changed, and declared:** state the app's startup is known to rely
   on a launcher for, or that a loaded row needs. Each component declares
-  this in its metadata (for example `leaves = ["d2sram-clocks"]`), and the
-  report lists it. On Daisy, today, that means:
-  - the D2 SRAM clocks;
-  - FPU access with no bootloader, because libDaisy's BOOT_APP startup
-    skips SystemInit;
-  - backup SRAM write access, for boot_info and the diag words.
+  this in its metadata with `state=`, a comma list of short tags (for
+  example `state=d2sram-clocks`), and the report lists it. The tags name
+  state the app inherits, not transient state the stub restores. A tag
+  matches `^[a-z0-9][a-z0-9-]*$`; there is no fixed vocabulary, and
+  `check-library` rejects a malformed tag. The free-text `leaves=` stays as
+  the human description. On Daisy, today, that means:
+  - the D2 SRAM clocks (`d2sram-clocks`);
+  - FPU access with no bootloader (`fpu`), because libDaisy's BOOT_APP
+    startup skips SystemInit;
+  - backup SRAM write access (`bkpsram-access`) and libDaisy's boot_info
+    (`boot-info`), for boot_info and the diag words;
+  - SDRAM (`sdram`) and the DWT cycle counter (`dwt`), when those
+    components are in the stub.
 - **Set for the app:** what any launcher sets, the vector table address
-  and the stack pointer.
+  and the stack pointer (`state=vtor, msp` on the core).
+
+**What the launcher leaves, and what the app needs.** A profile has an
+optional `[handoff]` table with two lists of tags:
+- `launcher_leaves`: state the launcher already leaves set when it jumps.
+  The stock-bootloader profile says `["fpu", "d2sram-clocks",
+  "bkpsram-access"]`, measured on the board; with no bootloader it is `[]`,
+  the reset state.
+- `needs`: state the app needs at hand-off, a default for apps on that
+  profile. The Daisy profiles say `["fpu"]`: libDaisy apps are built
+  hard-float, and their BOOT_SRAM and BOOT_QSPI startup skips SystemInit.
+  An app config may say `[stub] needs = [...]`, which replaces the
+  profile's list. An app that does not use the FPU says `needs = []`.
+
+Both tables are optional; absent means empty lists. Lists replace the
+parent's under `extends`, as other profile lists do.
+
+**The check.** For a stub linked from a library, every tag in the effective
+`needs` must be in `launcher_leaves` or in the `state` of a selected
+component. If not, the pack fails and names the tag. When a library
+component provides it, the message names that component and suggests
+`--stub-add NAME` (or `add` in the app config's `[stub]`); otherwise it says
+no component in the library provides it. A prebuilt stub (`--stub`) has no
+component list to check, and neither does a dry run with no library: the
+report then says `needs    not checked: stub not linked from a component
+library`.
+
+**The report** lists, after the `leaves` lines:
+- `state    set for the app: vtor (core), msp (core)`: the tags of the
+  always-present components;
+- `state    differs from launcher: d2sram-clocks (ds_d2sram_clock), ...`:
+  tags other components set that the launcher does not (`none` if empty);
+- `state    from launcher: fpu`: the launcher's tags, with `(also ds_x)` when
+  a component sets one too;
+- `needs    fpu: launcher` or `needs    fpu: ds_fpu_enable`: one line per
+  need (`needs    none` if there are none).
+
+Tags are in link order, and each is followed by the components that provide
+it. The stub record carries `state.<component>=tags` for every component
+with tags, plus `launcher_leaves=` and `needs=`.
 
 **Cache maintenance is not a policy.** On a core with caches, the hand-off
 always does it, whatever the enables were at entry or will be after:
@@ -1405,8 +1456,12 @@ The number of possible stubs grows quickly, so testing is per part:
    for a fail component's "does not return" path). The stub record
    carries the same text as `leaves.<component>=...` keys, so `info`
    shows it too. Components whose text starts with "nothing" are left
-   out. The text is still free-form; tags, checks and the interrupt
-   policy of 13.6 are not done.
+   out. The text is still free-form. **[piece 2 done 2026-12-20]**
+   Components declare `state=` tags, profiles have a `[handoff]` table
+   (`launcher_leaves`, `needs`), an app config may replace `needs` with
+   `[stub] needs`, the linker fails when a need is unmet, and the report and
+   stub record show it all (13.6a). The interrupt policy of 13.6 is still
+   not done.
 4. **[done 2026-12-19]** Add the SDRAM component. Built: `ds_sdram_16mx32`
    (`src/stubs/daisy-seed`, `NOTES.md` section 10), and the profile key that
    links it only when needed: `requires = [...]` on a RAM `[memory.X]` range

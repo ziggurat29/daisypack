@@ -7,6 +7,7 @@ DP_COMP("version=1\n"
         "stack=0\n" /* ds_bkp_enable is a leaf and uses no stack */
         "work=0\n"
         "leaves=backup SRAM bus clock on, PWR_CR1.DBP set\n"
+        "state=bkpsram-access\n"
         "desc=backup SRAM enable (ds_bkp_enable)\n");
 
 void ds_bkp_enable(void)

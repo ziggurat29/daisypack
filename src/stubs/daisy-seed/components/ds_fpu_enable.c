@@ -8,6 +8,7 @@ DP_COMP("version=1\n"
         "stack=0\n" /* a leaf */
         "work=0\n"
         "leaves=CP10 and CP11 full access (FPU enabled)\n"
+        "state=fpu\n"
         "desc=enable the FPU before the app, as SystemInit would\n");
 
 static void fpu_enable(void)

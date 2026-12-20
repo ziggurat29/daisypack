@@ -10,6 +10,7 @@ DP_COMP("version=1\n"
         "stack=0\n" /* a leaf, no stack */
         "work=0\n"
         "leaves=D2 SRAM1..3 clocks on\n"
+        "state=d2sram-clocks\n"
         "desc=enable the D2 SRAM clocks before the load\n");
 
 static void d2sram_clock(void)

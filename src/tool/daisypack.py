@@ -24,6 +24,7 @@ for provenance and unpack) and docs/user-guide.md for use.
 
 import argparse
 import os
+import re
 import struct
 import sys
 import tomllib
@@ -549,6 +550,11 @@ class Profile:
     stub_library: Path = None    # component library (.a) to link a stub from
     components: list = field(default_factory=list)  # the stub's components
     stub_params: dict = field(default_factory=dict)  # [stub.params]
+    launcher_leaves: list = field(default_factory=list)  # [handoff]: state the
+                                                         # launcher leaves set
+    needs: list = field(default_factory=list)   # [handoff]: state the app needs
+                                                # (an app's [stub] needs
+                                                # replaces it, in load_config)
 
 
 @dataclass
@@ -627,9 +633,11 @@ def _find_profile(name, dirs):
 
 
 _PROFILE_KEYS = {"description", "stub", "vectors", "extends", "memory",
-                 "region", "host", "scratch", "stub_library", "components"}
+                 "region", "host", "scratch", "stub_library", "components",
+                 "handoff"}
 _STUB_TABLE_KEYS = {"params"}                     # a profile's [stub] table
-_APP_STUB_KEYS = {"add", "remove", "params"}      # an app config's [stub]
+_APP_STUB_KEYS = {"add", "remove", "params", "needs"}   # an app config's [stub]
+_HANDOFF_KEYS = {"launcher_leaves", "needs"}      # a profile's [handoff] table
 
 
 def _stub_params(t, where):
@@ -648,6 +656,23 @@ def _name_list(v, where):
     if not isinstance(v, list) or not all(isinstance(x, str) and x for x in v):
         raise DaisypackError(f"{where}: expected a list of component names")
     return list(v)
+
+
+STATE_TAG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+
+
+def _tag_list(v, where):
+    """A list of hand-off state tags (design 13.6a), de-duplicated in order."""
+    if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+        raise DaisypackError(f"{where}: expected a list of state tags")
+    for x in v:
+        if not STATE_TAG_RE.match(x):
+            raise DaisypackError(f"{where}: bad state tag {x!r} (lowercase "
+                                 f"letters, digits and '-', not starting "
+                                 f"with '-')")
+    return list(dict.fromkeys(v))
+
+
 _MEMORY_KEYS = {"kind", "start", "size", "limit", "available", "why",
                 "requires"}
 
@@ -684,6 +709,10 @@ def _load_profile_dict(path, dirs, stack):
         d["stub_library"] = str((path.parent / d["stub_library"]).resolve())
     if "components" in d:
         _name_list(d["components"], f"{where} components")
+    if "handoff" in d:
+        _check_keys(d["handoff"], _HANDOFF_KEYS, f"{where} [handoff]")
+        for k in _HANDOFF_KEYS & set(d["handoff"]):
+            d["handoff"][k] = _tag_list(d["handoff"][k], f"{where} [handoff] {k}")
     if "stub" in d and "stub_library" in d:
         raise DaisypackError(f"{where}: 'stub' (a prebuilt stub) and "
                              f"'stub_library' (a stub linked at pack time) are "
@@ -760,7 +789,9 @@ def _build_profile(d, name, path):
                    _ranges(host.get("sp_reject", []), f"{where} host.sp_reject"),
                    _ranges(host.get("entry_accept", []), f"{where} host.entry_accept"),
                    scratch_mem, Path(lib) if lib else None,
-                   list(d.get("components", [])), dict(d.get("stub_params", {})))
+                   list(d.get("components", [])), dict(d.get("stub_params", {})),
+                   list(d.get("handoff", {}).get("launcher_leaves", [])),
+                   list(d.get("handoff", {}).get("needs", [])))
 
 
 _APP_KEYS = {"profile", "defaults", "sections", "app", "reserve", "region",
@@ -861,6 +892,8 @@ def load_config(app_toml, profile_dirs=()):
     add = _name_list(st.get("add", []), f"{where} [stub] add")
     remove = _name_list(st.get("remove", []), f"{where} [stub] remove")
     sparams = _stub_params(st.get("params", {}), f"{where} [stub.params]")
+    if "needs" in st:   # replaces the profile's, so an app can say needs = []
+        prof.needs = _tag_list(st["needs"], f"{where} [stub] needs")
     return Config(app_toml, prof, method, verify, sections, vectors, reserves,
                   add, remove, sparams)
 
@@ -1132,7 +1165,7 @@ _THUMB_BRANCH = {R_ARM_THM_CALL: 1 << 24, R_ARM_THM_JUMP24: 1 << 24,
 
 COMP_KEYS = ("name", "version", "phase", "order", "method", "provides",
              "default", "requires", "stack", "work", "params", "leaves",
-             "desc", "role", "alt_decoder")
+             "state", "desc", "role", "alt_decoder")
 COMP_MAIN_REQUIRED = ("version", "stack", "work", "leaves", "desc")
 ROLE_CACHE, ROLE_DISPATCH = "cache-maintenance", "dispatch"
 COMP_ROLES = (ROLE_CACHE, ROLE_DISPATCH)
@@ -1315,6 +1348,10 @@ def parse_component(member, data, where=""):
                 probs.append(f"{k} {meta[k]!r} is not a non-negative integer")
         if meta.get("stack", "0").isdigit() and int(meta.get("stack", "0")) % 4:
             probs.append(f"stack {meta['stack']} is not a multiple of 4")
+        for t in [x.strip() for x in meta.get("state", "").split(",")]:
+            if t and not STATE_TAG_RE.match(t):
+                probs.append(f"state tag {t!r} is not lowercase letters, "
+                             f"digits and '-' (not starting with '-')")
         if meta.get("role", "") and meta["role"] not in COMP_ROLES:
             probs.append(f"unknown role {meta['role']!r} (known: "
                          f"{', '.join(COMP_ROLES)})")
@@ -1681,6 +1718,10 @@ class StubRequest:
     # components the rows' destinations require ([memory.X] requires):
     # name -> why
     needs: dict = field(default_factory=dict)
+    # hand-off state (design 13.6a): what the launcher leaves set, and what
+    # the app needs; the linker checks each need is provided
+    launcher_leaves: list = field(default_factory=list)
+    handoff_needs: list = field(default_factory=list)
 
 
 @dataclass
@@ -1702,6 +1743,10 @@ class LinkedStub:
     leaves: list = field(default_factory=list)    # [(component, what it
                                                   # leaves changed)], link
                                                   # order, "nothing" omitted
+    state: list = field(default_factory=list)     # [(component, [tag])],
+                                                  # link order, tagged only
+    launcher_leaves: list = field(default_factory=list)
+    needs: list = field(default_factory=list)     # the app's needs, checked
     record: str = ""
     relocs: list = field(default_factory=list)   # every applied relocation:
                                                  # (offset, type, symbol name)
@@ -1915,6 +1960,28 @@ class _Linker:
                         self.comps[n].role != ROLE_CACHE:
                     raise DaisypackError(f"{n}: hand-off order {h.order} is "
                                          f"reserved for the cache maintenance")
+        self.check_needs()
+
+    def check_needs(self):
+        """Every state tag the app needs at the hand-off must be left set by
+        the launcher or provided by a selected component (design 13.6a)."""
+        have = set(self.req.launcher_leaves)
+        have.update(state_providers(_state(self.comps, self.sel)))
+        for t in self.req.handoff_needs:
+            if t in have:
+                continue
+            cands = sorted(n for n, c in self.comps.items()
+                           if t in c.keys("state") and n not in self.sel)
+            if cands:
+                hint = (f"{cands[0]} provides it: add it with --stub-add "
+                        f"{cands[0]} (or `add` in the app config's [stub])")
+            else:
+                hint = f"no component in {self.lib.path.name} provides it"
+            raise DaisypackError(
+                f"the app needs hand-off state '{t}', but the launcher does not "
+                f"leave it set and no component of this stub provides it; "
+                f"{hint}. (Needs come from the profile's [handoff] needs or "
+                f"the app config's [stub] needs.)")
 
     def unused_decoder(self, n):
         """Decoder pruning: a listed component that is only decoders (no
@@ -2327,6 +2394,9 @@ class _Linker:
                           self.unsafe, rule,
                           versions={n: comps[n].version for n in self.sel},
                           leaves=_leaves(comps, self.sel),
+                          state=_state(comps, self.sel),
+                          launcher_leaves=list(req.launcher_leaves),
+                          needs=list(req.handoff_needs),
                           relocs=applied, symbols=syms)
         link.record = _stub_record(self.lib, link, sinfo, size)
         st = StubInfo(self.lib.path, True, size, 0, [], bytes(img), size, sinfo,
@@ -2372,6 +2442,28 @@ def _leaves(comps, names):
     return out
 
 
+def _state(comps, names):
+    """[(component, [tag])] for the selected components that declare `state`
+    tags (state the app inherits), in link order."""
+    out = []
+    for n in names:
+        tags = list(dict.fromkeys(comps[n].keys("state")))
+        if tags:
+            out.append((n, tags))
+    return out
+
+
+def state_providers(state, tags=None):
+    """{tag: [component]} from [(component, [tag])], in order; only `tags`
+    (a collection) if given."""
+    out = {}
+    for n, ts in state:
+        for t in ts:
+            if tags is None or t in tags:
+                out.setdefault(t, []).append(n)
+    return out
+
+
 def _stub_record(lib, link, info, size):
     """The key=value text the output ELF carries in .daisypack.stub."""
     lines = ["daisypack-stub-record=1",
@@ -2389,6 +2481,10 @@ def _stub_record(lib, link, info, size):
         lines.append(f"dropped={n} why={why}")
     for n, t in link.leaves:
         lines.append(f"leaves.{n}={t}")
+    for n, tags in link.state:
+        lines.append(f"state.{n}={', '.join(tags)}")
+    lines.append(f"launcher_leaves={', '.join(link.launcher_leaves)}")
+    lines.append(f"needs={', '.join(link.needs)}")
     for k in (GLUE, TABLES):
         if link.sizes.get(k):
             lines.append(f"{'generated' if k == GLUE else 'tables'}_size={link.sizes[k]}")
@@ -3460,6 +3556,40 @@ def write_output(path, data):
 # ---------------------------------------------------------------------------
 # Report
 
+def format_handoff(lk):
+    """Report lines for the state the app inherits (design 13.6a): what the
+    stub sets for any app, how it differs from the launcher, what comes from
+    the launcher, and where each need is met."""
+    def items(tags, by, also=False):
+        parts = []
+        for t in tags:
+            ns = by.get(t, [])
+            if not ns:
+                parts.append(t)
+            elif also:
+                parts.append(f"{t} (also {', '.join(ns)})")
+            else:
+                parts.append(f"{t} ({', '.join(ns)})")
+        return ", ".join(parts) or "none"
+    always = state_providers([(n, ts) for n, ts in lk.state
+                              if n in ALWAYS_COMPONENTS])
+    other = state_providers([(n, ts) for n, ts in lk.state
+                             if n not in ALWAYS_COMPONENTS])
+    differs = {t: ns for t, ns in other.items() if t not in lk.launcher_leaves}
+    every = state_providers(lk.state)
+    out = [f"  state    set for the app: {items(always, always)}",
+           f"  state    differs from launcher: {items(differs, differs)}",
+           f"  state    from launcher: "
+           f"{items(lk.launcher_leaves, every, also=True)}"]
+    for t in lk.needs:
+        who = "launcher" if t in lk.launcher_leaves else \
+            ", ".join(every.get(t, [])) or "none"
+        out.append(f"  needs    {t}: {who}")
+    if not lk.needs:
+        out.append("  needs    none")
+    return out
+
+
 def format_link(st):
     """Report lines for a stub linked from a library: what is in it and why,
     sizes, parameters, hook order and dispatch, and loud warnings."""
@@ -3482,6 +3612,7 @@ def format_link(st):
         tag = ("on fail" if t.lower().startswith("does not return")
                else "leaves")
         out.append(f"  {tag:<8} {n:<{w}}  {t}")
+    out += format_handoff(lk)
     for ph in HOOK_PHASES:
         hs = ", ".join(f"{f} ({n} {o})" for f, n, o in lk.hooks[ph]) or "none"
         out.append(f"  {ph:<8} {hs}; {lk.dispatch[ph]}")
@@ -3518,6 +3649,9 @@ def format_report(lay):
     out.append(f"stub       {hexa(lay.stub_start)} .. {hexa(lay.stub_end)}   {sdesc}")
     if st.linked is not None:
         out += format_link(st)
+    elif prof.needs:
+        out.append("  needs    not checked: stub not linked from a component "
+                   "library")
     nverify = sum(1 for r in lay.rows if r.method == "xip")
     extra = f" ({nverify} verify-only)" if nverify else ""
     sc = lay.scratch
@@ -3598,7 +3732,8 @@ def stub_request(config, elf, args):
     remove = list(config.stub_remove) + list(getattr(args, "stub_remove", None) or [])
     return StubRequest(list(prof.components), add, remove, params,
                        methods_used(elf, config), prof.name,
-                       stub_needs(elf, config))
+                       stub_needs(elf, config), list(prof.launcher_leaves),
+                       list(prof.needs))
 
 
 def link_options(args):

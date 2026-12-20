@@ -62,6 +62,7 @@ DP_COMP("version=1\n"
         "work=0\n"
         "leaves=FMC and SDRAM up (32 MHz SDCLK), GPIO C..I clocks on, "
         "FMC pins in AF12\n"
+        "state=sdram\n"
         "desc=bring up the FMC and the SDRAM so that rows can load there\n");
 
 #define RCC_AHB3ENR 0x580244D4u

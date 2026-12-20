@@ -10,6 +10,7 @@ DP_COMP("version=1\n"
         "work=0\n"
         "leaves=DWT cycle counter running, DEMCR.TRCENA set; DS_DIAG_CYCLES "
         "written\n"
+        "state=dwt\n"
         "desc=DWT cycle count from entry to hand-off\n");
 
 static u32 timing_start(void)

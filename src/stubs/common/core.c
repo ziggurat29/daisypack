@@ -21,6 +21,7 @@ DP_COMP("version=2\n"
         "work=0\n"
         "leaves=VTOR set to the app's vector table, MSP and PRIMASK as the "
         "app expects\n"
+        "state=vtor, msp\n"
         "desc=header checks, row loop, CRC checks, the jump to the app\n");
 
 static u32 crc_region(u32 crc, u32 addr, u32 n)
