@@ -639,13 +639,21 @@ def test_pack_report_and_record(tmp_path):
     assert "handoff  boot_info (ds_boot_info 00500), fpu_enable (ds_fpu_enable 00510)" \
         ", caches_handoff (ds_cache_handoff 99999)" in rep
     assert "stack    core 16" in rep
+    # what the stub leaves changed for the app (design 13.6a); components
+    # whose leaves= says "nothing" are not listed
+    assert re.search(r"leaves   ds_fpu_enable +CP10 and CP11 full access", rep)
+    assert re.search(r"leaves   ds_d2sram_clock +D2 SRAM1\.\.3 clocks on", rep)
+    assert not re.search(r"leaves   dec_", rep)
+    assert re.search(r"on fail  ds_fail_blink +does not return", rep)
     info = subprocess.run([sys.executable, str(SCRIPT), "info", str(out)],
                           capture_output=True, text=True)
     assert info.returncode == 0 and "all checks OK" in info.stdout
     assert "stub record (.daisypack.stub):" in info.stdout
     assert "component=ds_fpu_enable version=1" in info.stdout
+    assert "leaves.ds_fpu_enable=CP10 and CP11 full access" in info.stdout
     rec = dp.stub_record(dp.read_elf(out))
     assert rec.startswith("daisypack-stub-record=1\n")
+    assert "leaves.dec_" not in rec
 
 
 def test_pack_param_in_report_and_record(tmp_path):

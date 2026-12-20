@@ -1699,6 +1699,9 @@ class LinkedStub:
     unsafe: list           # warnings that must be loud
     stack_rule: str
     versions: dict = field(default_factory=dict)  # component -> version
+    leaves: list = field(default_factory=list)    # [(component, what it
+                                                  # leaves changed)], link
+                                                  # order, "nothing" omitted
     record: str = ""
     relocs: list = field(default_factory=list)   # every applied relocation:
                                                  # (offset, type, symbol name)
@@ -2323,6 +2326,7 @@ class _Linker:
                           self.dropped, sizes, hook_list, decs, dispatch, plist,
                           self.unsafe, rule,
                           versions={n: comps[n].version for n in self.sel},
+                          leaves=_leaves(comps, self.sel),
                           relocs=applied, symbols=syms)
         link.record = _stub_record(self.lib, link, sinfo, size)
         st = StubInfo(self.lib.path, True, size, 0, [], bytes(img), size, sinfo,
@@ -2356,6 +2360,18 @@ def _pack_order(pieces, start):
     return out
 
 
+def _leaves(comps, names):
+    """[(component, leaves text)] for the selected components whose `leaves`
+    key says they change state the app inherits; a text that starts with
+    "nothing" is left out (design 13.6a: the stub is transparent otherwise)."""
+    out = []
+    for n in names:
+        t = comps[n].meta.get("leaves", "").strip()
+        if t and not t.lower().startswith("nothing"):
+            out.append((n, t))
+    return out
+
+
 def _stub_record(lib, link, info, size):
     """The key=value text the output ELF carries in .daisypack.stub."""
     lines = ["daisypack-stub-record=1",
@@ -2371,6 +2387,8 @@ def _stub_record(lib, link, info, size):
                      f"size={link.sizes.get(n, 0)} why={link.why[n]}")
     for n, why in link.dropped:
         lines.append(f"dropped={n} why={why}")
+    for n, t in link.leaves:
+        lines.append(f"leaves.{n}={t}")
     for k in (GLUE, TABLES):
         if link.sizes.get(k):
             lines.append(f"{'generated' if k == GLUE else 'tables'}_size={link.sizes[k]}")
@@ -3458,6 +3476,12 @@ def format_link(st):
                           else "table terminators"))
     for n, why in lk.dropped:
         out.append(f"  dropped  {n}: {why}")
+    for n, t in lk.leaves:
+        # a fail component's "does not return: ..." is the failure path,
+        # where the app never runs; label it so it is not read as app state
+        tag = ("on fail" if t.lower().startswith("does not return")
+               else "leaves")
+        out.append(f"  {tag:<8} {n:<{w}}  {t}")
     for ph in HOOK_PHASES:
         hs = ", ".join(f"{f} ({n} {o})" for f, n, o in lk.hooks[ph]) or "none"
         out.append(f"  {ph:<8} {hs}; {lk.dispatch[ph]}")

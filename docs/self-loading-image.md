@@ -1399,7 +1399,14 @@ The number of possible stubs grows quickly, so testing is per part:
    linker's closure.
 3. Add explicit overrides and the hand-off policies. (The overrides
    `--stub-add`, `--stub-remove`, `--stub-param` and `[stub]` in the app
-   config are done; the hand-off policies are not.)
+   config are done; the hand-off policies are not.) **[part done
+   2026-12-20]** For a linked stub, the pack report now lists each
+   component's `leaves` text (a `leaves` line per component, or `on fail`
+   for a fail component's "does not return" path). The stub record
+   carries the same text as `leaves.<component>=...` keys, so `info`
+   shows it too. Components whose text starts with "nothing" are left
+   out. The text is still free-form; tags, checks and the interrupt
+   policy of 13.6 are not done.
 4. **[done 2026-12-19]** Add the SDRAM component. Built: `ds_sdram_16mx32`
    (`src/stubs/daisy-seed`, `NOTES.md` section 10), and the profile key that
    links it only when needed: `requires = [...]` on a RAM `[memory.X]` range
