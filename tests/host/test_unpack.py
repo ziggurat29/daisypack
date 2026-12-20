@@ -289,7 +289,7 @@ def test_refusal_names_a_linked_stub(tmp_path, capsys):
         rc, _o, err = cli(capsys, "pack", p1, "-c", cfg, "--profile-dir", PROFILE_DIR,
                           "--stub-library", LIB, *args)
         assert rc == 1
-        assert "already daisypacked (stub at 0x90040558, 'daisy-seed-stock-bl:" in err
+        assert "already daisypacked (stub at 0x900405B0, 'daisy-seed-stock-bl:" in err
     # and the all-RAM one, which used to fail on its vectors symbol instead
     app = SELFTEST / "selftest-ram-stock-bl.elf"
     cfg = CFG_DIR / "ram-stock-bl.toml"

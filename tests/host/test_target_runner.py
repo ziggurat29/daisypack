@@ -93,8 +93,9 @@ def test_write_hex_outside_region(tmp_path):
 def test_cases():
     cases = rt.all_cases()
     names = [c.name for c in cases]
-    assert len(names) == len(set(names)) == 26
+    assert len(names) == len(set(names)) == 28
     for prof in ("stock-bl", "no-bl"):
+        assert f"quiesce-{prof}" in names
         assert f"sdram-{prof}" in names and f"sdram-reinit-{prof}" in names
         assert f"deflate-{prof}" in names and f"deflate-bit-{prof}" in names
         for layout in ("ram", "mixed"):
@@ -470,8 +471,116 @@ def test_parse_r32():
     assert 0x450 not in w and len(w) == 7
 
 
-def diag(app=0, fail=0, cycles=0, status=0, version=3):
-    return rt.Diag(status, 0, version, fail, cycles, app)
+def diag(app=0, fail=0, cycles=0, status=0, version=3, irq=None):
+    return rt.Diag(status, 0, version, fail, cycles, app, irq=irq)
+
+
+def test_quiesce_cases():
+    cases = {c.name: c for c in rt.all_cases()}
+    for prof in ("no-bl", "stock-bl"):
+        c = cases[f"quiesce-{prof}"]
+        assert c.irq == "quiesce" and c.irq_check == "quiet" and c.expect == "pass"
+        assert c.layout == "ram" and c.app == f"build/apps/selftest/selftest-ram-{prof}.elf"
+        assert c.config == f"tests/apps/selftest/ram-quiesce-{prof}.toml"
+        assert (ROOT / c.config).is_file()
+        assert "[stub]" in (ROOT / c.config).read_text(encoding="utf-8")
+        assert 'irq = "quiesce"' in (ROOT / c.config).read_text(encoding="utf-8")
+        # linked: nothing is added by flag; the policy comes from the config
+        assert rt.stub_args(c, [])[0] == ["--stub-library", rt.STUB_LIBRARY]
+    # the control is the plain stock-bl ram case, nothing else checks the word
+    assert [n for n, c in cases.items() if c.irq_check == "live"] == ["ram-stock-bl"]
+    assert [n for n, c in cases.items() if c.irq_check == "quiet"] == \
+        ["quiesce-no-bl", "quiesce-stock-bl"]
+
+
+def test_verdict_irq_quiesce_must_be_quiet():
+    q = next(c for c in rt.all_cases() if c.name == "quiesce-no-bl")
+    base = rt.IRQ_BASE
+    ok, why = rt.verdict(q, diag(app=rt.APP_PASS, irq=base))
+    assert ok and not why
+    for bits, text in ((rt.IRQ_SYSTICK, "SysTick running"),
+                       (rt.IRQ_ENABLED, "NVIC line enabled"),
+                       (rt.IRQ_PENDING, "NVIC line pending"),
+                       (rt.IRQ_EARLY, "exception before reset handler")):
+        ok, why = rt.verdict(q, diag(app=rt.APP_PASS, irq=base | bits))
+        assert not ok and text in why[0] and "0x1A000000" in why[0]
+    # a word the app never wrote is not quiet either
+    ok, why = rt.verdict(q, diag(app=rt.APP_PASS, irq=0))
+    assert not ok and "not written" in why[0]
+
+
+def test_verdict_irq_control_must_see_something_live():
+    c = next(c for c in rt.all_cases() if c.name == "ram-stock-bl")
+    ok, why = rt.verdict(c, diag(app=rt.APP_PASS, irq=rt.IRQ_BASE | rt.IRQ_SYSTICK))
+    assert ok and not why
+    ok, why = rt.verdict(c, diag(app=rt.APP_PASS,
+                                 irq=rt.IRQ_BASE | rt.IRQ_SYSTICK | rt.IRQ_ENABLED))
+    assert ok
+    # what the board shows [measured]: the tick was taken at the hand-off and
+    # the app's handler stopped SysTick before Reset_Handler looked
+    ok, why = rt.verdict(c, diag(app=rt.APP_PASS,
+                                 irq=rt.IRQ_BASE | rt.IRQ_ENABLED | rt.IRQ_EARLY))
+    assert ok and not why
+    ok, why = rt.verdict(c, diag(app=rt.APP_PASS, irq=rt.IRQ_BASE))
+    assert not ok and "control" in why[0] and "could not see it" in why[0]
+    ok, why = rt.verdict(c, diag(app=rt.APP_PASS, irq=0))
+    assert not ok and "control" in why[0]
+
+
+def test_verdict_irq_is_only_shown_elsewhere():
+    cases = {c.name: c for c in rt.all_cases()}
+    for name in ("ram-no-bl", "mixed-stock-bl", "regions-no-bl", "sdram-no-bl"):
+        for irq in (0, rt.IRQ_BASE, rt.IRQ_BASE | 0xF):
+            ok, why = rt.verdict(cases[name], diag(app=rt.APP_PASS, irq=irq))
+            assert ok and not why, (name, irq)
+    d = diag(app=rt.APP_PASS, irq=rt.IRQ_BASE | rt.IRQ_SYSTICK | rt.IRQ_PENDING)
+    assert "irq 0x1A000005 (SysTick running, NVIC line pending)" in d.lines()
+    assert "irq 0x1A000000 (nothing live)" in diag(irq=rt.IRQ_BASE).lines()
+    assert not [ln for ln in diag().lines() if ln.startswith("irq")]
+
+
+def test_quiesce_skipped_with_prebuilt_stubs(monkeypatch, tmp_path):
+    monkeypatch.setattr(rt, "ROOT", tmp_path)
+    r = rt.Runner(dry=True)
+    c = next(c for c in rt.all_cases() if c.name == "quiesce-no-bl")
+    res = rt.run_case(c, r, None, False, linked=False)
+    assert res.status == "SKIP" and "needs a linked stub" in res.lines[0]
+    assert r.log == []
+    assert "irq = quiesce" in c.describe()
+
+
+@pytest.mark.parametrize("mode", [[], ["--stub-table", "--stub-all-decoders",
+                                       "--stub-ld-order"]])
+def test_quiesce_dry_run_linked(monkeypatch, tmp_path, no_subprocess, mode):
+    monkeypatch.setenv("DAISYPACK_BOOTLOADER_HEX", "stockboot.hex")
+    monkeypatch.setattr(rt, "ROOT", tmp_path)
+    r = rt.Runner(dry=True)
+    for name in ("quiesce-no-bl", "quiesce-stock-bl"):
+        c = next(c for c in rt.all_cases() if c.name == name)
+        assert rt.run_case(c, r, rt.bootloader_hex(True), False, mode).status == "DRY"
+    packs = [ln for ln in r.log if " pack " in ln]
+    assert len(packs) == 2
+    assert all("-c tests/apps/selftest/ram-quiesce-" in ln for ln in packs)
+    assert all("--stub-library build/stubs/daisy-seed/daisy-seed.a" in ln
+               for ln in packs)
+    # the read-back reaches DIAG_APP_IRQ: -r32 0x38800FF0 0x10 covers it
+    assert any("-r32 0x38800FF0 0x10" in ln for ln in r.log)
+
+
+def test_read_diag_takes_the_irq_word(monkeypatch):
+    r = rt.Runner(dry=False)
+    out = "\n".join(f"0x{a:08X} : 0x{v:08X}" for a, v in (
+        (rt.BOOT_INFO_STATUS, 0), (rt.BOOT_INFO_DATA, 0),
+        (rt.BOOT_INFO_VERSION, 3), (rt.DIAG_FAIL, 0), (rt.DIAG_CYCLES, 0),
+        (rt.DIAG_APP_RESULT, rt.APP_PASS), (rt.DIAG_APP_IRQ, 0x1A000001)))
+    monkeypatch.setattr(r, "read_regs", lambda *a, **k: {rt.RCC_AHB4ENR: 0})
+    monkeypatch.setattr(r, "cube", lambda *a, **k: out)
+    monkeypatch.setattr(rt, "parse_r32", lambda text: {
+        rt.BOOT_INFO_STATUS: 0, rt.BOOT_INFO_DATA: 0, rt.BOOT_INFO_VERSION: 3,
+        rt.DIAG_FAIL: 0, rt.DIAG_CYCLES: 0, rt.DIAG_APP_RESULT: rt.APP_PASS,
+        rt.DIAG_APP_IRQ: 0x1A000001})
+    d = r.read_diag([])
+    assert d.irq == 0x1A000001 and d.app == rt.APP_PASS
 
 
 def test_verdict():
@@ -554,11 +663,20 @@ def test_dry_run_commands(monkeypatch, tmp_path, no_subprocess, capsys):
     monkeypatch.setattr(rt, "ROOT", tmp_path)       # no packed images yet
     r = rt.Runner(dry=True)
     bl = rt.bootloader_hex(True)
-    n = len(rt.all_cases())
-    nbl = sum(c.profile == "no-bl" for c in rt.all_cases())
+    # prebuilt stubs: the quiesce cases need a linked stub and are skipped
+    allc = rt.all_cases()
+    skipped = [c for c in allc if c.irq]
+    assert [c.name for c in skipped] == ["quiesce-no-bl", "quiesce-stock-bl"]
+    runs = [rt.run_case(c, r, bl, False) for c in skipped]
+    assert [x.status for x in runs] == ["SKIP"] * 2
+    assert all("needs a linked stub" in x.lines[0] for x in runs)
+    assert r.log == []
+    cases = [c for c in allc if not c.irq]
+    n = len(cases)
+    nbl = sum(c.profile == "no-bl" for c in cases)
     nst = n - nbl
     assert (n, nbl, nst) == (26, 14, 12)
-    res = [rt.run_case(c, r, bl, False) for c in rt.all_cases()]
+    res = [rt.run_case(c, r, bl, False) for c in cases]
     assert [x.status for x in res] == ["DRY"] * n
     cli = [ln for ln in r.log if "STM32_Programmer_CLI" in ln]
     writes = [ln for ln in cli if " -w " in ln]
@@ -580,13 +698,14 @@ def test_dry_run_commands(monkeypatch, tmp_path, no_subprocess, capsys):
         assert ln.index("0x580244DC") < ln.index("0x580244E0") < ln.index("0xDEADBEEF") \
             < ln.index("0x38800FF0")
         assert "0x58024800" in ln and "0x38800FF8 0x00000000" in ln
+        assert "-w32 0x38800FFC 0x00000000" in ln     # DIAG_APP_IRQ is cleared too
         assert "<RCC_AHB2ENR|0xE0000000>" in ln      # D2 SRAM1..3 clocks
         assert "<each row's first, last and every 1 KiB word, and the guard words>" in ln
     reads = [ln for ln in cli if "<each guard word>" in ln]
     assert len(reads) == n and all("<RCC_AHB2ENR|0xE0000000>" in ln for ln in reads)
     # boot_info: no-bl armed with the opposite of what its stub writes;
     # stock-bl status 0, version left alone
-    for c, ln in zip(rt.all_cases(), arm):
+    for c, ln in zip(cases, arm):
         if c.profile == "no-bl":
             assert "-w32 0x38800000 0xFFFFFFFF" in ln and "-w32 0x38800008 0x00000000" in ln
         else:

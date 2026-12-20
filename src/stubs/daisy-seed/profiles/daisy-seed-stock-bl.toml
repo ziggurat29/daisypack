@@ -27,6 +27,10 @@ launcher_leaves = ["fpu", "d2sram-clocks", "bkpsram-access"]
 # hard-float, and their BOOT_SRAM/BOOT_QSPI startup skips SystemInit (which
 # is what would enable the FPU). An app's [stub] needs replaces this list.
 needs = ["fpu"]
+# the stub hands over the launcher's interrupt state as it is; the stock
+# bootloader leaves SysTick and an IRQ line live (NOTES.md section 4). An app
+# may set `[stub] irq = "quiesce"` to have them stopped.
+irq = "restore"
 
 [memory.itcm]
 kind = "ram"

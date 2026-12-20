@@ -555,6 +555,8 @@ class Profile:
     needs: list = field(default_factory=list)   # [handoff]: state the app needs
                                                 # (an app's [stub] needs
                                                 # replaces it, in load_config)
+    irq: str = "restore"    # [handoff] irq: the interrupt policy (an app's
+                            # [stub] irq replaces it); see IRQ_POLICIES
 
 
 @dataclass
@@ -636,8 +638,22 @@ _PROFILE_KEYS = {"description", "stub", "vectors", "extends", "memory",
                  "region", "host", "scratch", "stub_library", "components",
                  "handoff"}
 _STUB_TABLE_KEYS = {"params"}                     # a profile's [stub] table
-_APP_STUB_KEYS = {"add", "remove", "params", "needs"}   # an app config's [stub]
-_HANDOFF_KEYS = {"launcher_leaves", "needs"}      # a profile's [handoff] table
+_APP_STUB_KEYS = {"add", "remove", "params", "needs", "irq"}   # an app's [stub]
+_HANDOFF_KEYS = {"launcher_leaves", "needs", "irq"}   # a profile's [handoff]
+_HANDOFF_TAG_KEYS = {"launcher_leaves", "needs"}      # ... the tag lists
+
+# The interrupt hand-off policies (design 13.6). `restore` adds nothing: the
+# app gets the launcher's PRIMASK and whatever interrupt sources were live.
+# `quiesce` adds the component IRQ_QUIESCE_COMP, which stops them.
+IRQ_POLICIES = ("restore", "quiesce")
+IRQ_QUIESCE_COMP = "irq_quiesce"
+
+
+def _irq_policy(v, where):
+    if not isinstance(v, str) or v not in IRQ_POLICIES:
+        raise DaisypackError(f"{where}: irq = {v!r} is not one of "
+                             f"{', '.join(repr(p) for p in IRQ_POLICIES)}")
+    return v
 
 
 def _stub_params(t, where):
@@ -711,8 +727,10 @@ def _load_profile_dict(path, dirs, stack):
         _name_list(d["components"], f"{where} components")
     if "handoff" in d:
         _check_keys(d["handoff"], _HANDOFF_KEYS, f"{where} [handoff]")
-        for k in _HANDOFF_KEYS & set(d["handoff"]):
+        for k in _HANDOFF_TAG_KEYS & set(d["handoff"]):
             d["handoff"][k] = _tag_list(d["handoff"][k], f"{where} [handoff] {k}")
+        if "irq" in d["handoff"]:
+            _irq_policy(d["handoff"]["irq"], f"{where} [handoff]")
     if "stub" in d and "stub_library" in d:
         raise DaisypackError(f"{where}: 'stub' (a prebuilt stub) and "
                              f"'stub_library' (a stub linked at pack time) are "
@@ -791,7 +809,8 @@ def _build_profile(d, name, path):
                    scratch_mem, Path(lib) if lib else None,
                    list(d.get("components", [])), dict(d.get("stub_params", {})),
                    list(d.get("handoff", {}).get("launcher_leaves", [])),
-                   list(d.get("handoff", {}).get("needs", [])))
+                   list(d.get("handoff", {}).get("needs", [])),
+                   d.get("handoff", {}).get("irq", "restore"))
 
 
 _APP_KEYS = {"profile", "defaults", "sections", "app", "reserve", "region",
@@ -894,6 +913,8 @@ def load_config(app_toml, profile_dirs=()):
     sparams = _stub_params(st.get("params", {}), f"{where} [stub.params]")
     if "needs" in st:   # replaces the profile's, so an app can say needs = []
         prof.needs = _tag_list(st["needs"], f"{where} [stub] needs")
+    if "irq" in st:     # replaces the profile's
+        prof.irq = _irq_policy(st["irq"], f"{where} [stub]")
     return Config(app_toml, prof, method, verify, sections, vectors, reserves,
                   add, remove, sparams)
 
@@ -1722,6 +1743,7 @@ class StubRequest:
     # the app needs; the linker checks each need is provided
     launcher_leaves: list = field(default_factory=list)
     handoff_needs: list = field(default_factory=list)
+    irq: str = "restore"   # the interrupt policy: "quiesce" selects irq_quiesce
 
 
 @dataclass
@@ -1747,6 +1769,7 @@ class LinkedStub:
                                                   # link order, tagged only
     launcher_leaves: list = field(default_factory=list)
     needs: list = field(default_factory=list)     # the app's needs, checked
+    irq: str = "restore"                          # the interrupt policy
     record: str = ""
     relocs: list = field(default_factory=list)   # every applied relocation:
                                                  # (offset, type, symbol name)
@@ -1929,6 +1952,19 @@ class _Linker:
             self.want(n, "profile")
         for n, why in self.req.needs.items():
             self.want(n, why)   # refuses a removed one
+        if self.req.irq not in IRQ_POLICIES:
+            raise DaisypackError(f"irq policy {self.req.irq!r} is not one of "
+                                 f"{', '.join(IRQ_POLICIES)}")
+        if self.req.irq == "quiesce":
+            if IRQ_QUIESCE_COMP not in self.comps:
+                raise DaisypackError(
+                    f"irq = quiesce needs the component {IRQ_QUIESCE_COMP}, "
+                    f"which is not in {self.lib.path.name}")
+            if IRQ_QUIESCE_COMP in self.removed:
+                raise DaisypackError(
+                    f"irq = quiesce contradicts removing {IRQ_QUIESCE_COMP}: "
+                    f"drop one of them")
+            self.want(IRQ_QUIESCE_COMP, "irq policy quiesce")
         for n in self.req.add:
             self.want(n, "added")
         head = self.comps["head"]
@@ -2397,6 +2433,7 @@ class _Linker:
                           state=_state(comps, self.sel),
                           launcher_leaves=list(req.launcher_leaves),
                           needs=list(req.handoff_needs),
+                          irq=req.irq,
                           relocs=applied, symbols=syms)
         link.record = _stub_record(self.lib, link, sinfo, size)
         st = StubInfo(self.lib.path, True, size, 0, [], bytes(img), size, sinfo,
@@ -2485,6 +2522,7 @@ def _stub_record(lib, link, info, size):
         lines.append(f"state.{n}={', '.join(tags)}")
     lines.append(f"launcher_leaves={', '.join(link.launcher_leaves)}")
     lines.append(f"needs={', '.join(link.needs)}")
+    lines.append(f"irq={link.irq}")
     for k in (GLUE, TABLES):
         if link.sizes.get(k):
             lines.append(f"{'generated' if k == GLUE else 'tables'}_size={link.sizes[k]}")
@@ -3590,6 +3628,18 @@ def format_handoff(lk):
     return out
 
 
+def format_irq(lk):
+    """The report line for the interrupt policy (design 13.6): the policy,
+    and what the stub does about the launcher's interrupt sources."""
+    if IRQ_QUIESCE_COMP not in lk.order:
+        return ["  irq      restore: PRIMASK as the launcher left it; "
+                "interrupt sources untouched"]
+    who = (f"quiesce ({IRQ_QUIESCE_COMP})" if lk.irq == "quiesce" else
+           f"{lk.irq}, but {IRQ_QUIESCE_COMP} added")
+    return [f"  irq      {who}: SysTick stopped, NVIC lines disabled and "
+            f"cleared; PRIMASK as the launcher left it"]
+
+
 def format_link(st):
     """Report lines for a stub linked from a library: what is in it and why,
     sizes, parameters, hook order and dispatch, and loud warnings."""
@@ -3613,6 +3663,7 @@ def format_link(st):
                else "leaves")
         out.append(f"  {tag:<8} {n:<{w}}  {t}")
     out += format_handoff(lk)
+    out += format_irq(lk)
     for ph in HOOK_PHASES:
         hs = ", ".join(f"{f} ({n} {o})" for f, n, o in lk.hooks[ph]) or "none"
         out.append(f"  {ph:<8} {hs}; {lk.dispatch[ph]}")
@@ -3733,7 +3784,7 @@ def stub_request(config, elf, args):
     return StubRequest(list(prof.components), add, remove, params,
                        methods_used(elf, config), prof.name,
                        stub_needs(elf, config), list(prof.launcher_leaves),
-                       list(prof.needs))
+                       list(prof.needs), prof.irq)
 
 
 def link_options(args):
@@ -3779,6 +3830,11 @@ def resolve_stub(config, elf, args=None, dry_run=False):
             raise DaisypackError(f"{config.path} [stub]: needs a stub linked from "
                                  f"a library (--stub-library, or the profile's "
                                  f"stub_library)")
+        if config.profile.irq == "quiesce":
+            raise DaisypackError("irq = quiesce needs a stub linked from a "
+                                 "component library (--stub-library, or the "
+                                 "profile's stub_library); a prebuilt stub "
+                                 "cannot be given the irq_quiesce component")
         if config.profile.stub is None:
             raise DaisypackError(f"profile {config.profile.name}: no stub")
         st = load_stub(config.profile, dry_run)

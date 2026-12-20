@@ -69,6 +69,15 @@ to use the tool.
     neither left by the launcher nor provided by a component of the stub. An
     app config may replace the profile's list with `[stub] needs = [...]`
     (`needs = []` for an app that does not use the FPU). Design 13.6a.
+  - Interrupt policy: `irq = "restore"` (the default) or `"quiesce"`, in the
+    profile's `[handoff]` table or replacing it in the app config's `[stub]`.
+    `restore` hands the app the launcher's PRIMASK and whatever interrupt
+    sources the launcher left live (the stock Daisy bootloader leaves
+    SysTick and an IRQ line running). `quiesce` adds the component
+    `irq_quiesce`, which stops SysTick and disables and clears every NVIC
+    line; PRIMASK is still the launcher's. It needs a stub linked from a
+    library, and it is an error to also remove `irq_quiesce`. The report has
+    an `irq` line. Design 13.6.
   - `--stub-param NAME=VALUE`: set a component parameter, if the component
     has any (for example `ds_cache_ic` and `ds_cache_dc` of `ds_cache_enable`;
     also `[stub.params]` in the profile or the app config; the command line

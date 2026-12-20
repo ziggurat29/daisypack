@@ -13,6 +13,7 @@ particular board. See `docs/stub-authoring.md`.
 | `crc32.c` | zlib-compatible CRC-32 with a 16-entry nibble table, `dp_crc32()` |
 | `fill.c` | `dp_fill()`, copy or zero-fill (word at a time when aligned) |
 | `dec_stored.c`, `dec_zero.c`, `dec_lz4.c` | the decoders for methods 1, 4 and 2; `dp_lz4()` is bounds-safe and accepts exactly what the packer's reference decoder accepts |
+| `irq_quiesce.c` | the `quiesce` interrupt policy (an optional component, in no stub unless asked for): stops SysTick and disables and clears every NVIC line at the hand-off, for any Cortex-M |
 | `stub.ld` | linker-script template: linked at 0 (or `DAISYPACK_BASE`), one loadable segment, scratch symbols, the hook and decoder tables; discards `.daisypack.comp` |
 | `stub-flags.mk` | compiler and linker flags, and the list of generic components |
 | `stub.mk` | make fragment for a board whose stub is one source list: flags, rules, and `--emit-relocs` (`../template/` uses it); `../daisy-seed/Makefile` instead builds the components once into an archive and links lists of them |
@@ -83,6 +84,7 @@ stated, never left to the component names (check-library).
 | entry | 00900 | timing start |
 | bringup | 00500 | ordinary work |
 | handoff | 00500 | ordinary work (and 00510, ... for more than one) |
+| handoff | 00800 | interrupt quiesce (`irq_quiesce`), after the ordinary work |
 | handoff | 00900 | timing capture, near the end |
 | handoff | 99999 | **reserved for the cache maintenance, which must be last**: only the core's barrier and jump follow it, so no earlier hook's write can be left dirty in a D-cache |
 

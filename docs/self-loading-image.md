@@ -1201,24 +1201,61 @@ ds_cache_ic = 0           # a parameter of the ds_cache_enable component
 Removing a component that another component requires is an error, which
 names both. The report marks every override.
 
-### 13.6 Interrupts at the hand-off
+### 13.6 Interrupts at the hand-off **[restore and quiesce built 2026-12-20; masked proposed]**
 
 The stub always runs masked: the head masks interrupts on its first
-instruction. What matters is the state the app inherits. There are three
-policies, chosen by the platform module, and overridable in the app config:
-- **`restore`**: the launcher's PRIMASK, as today. With no launcher, this
-  is the reset state (unmasked, nothing enabled), which is what ordinary
-  startup code and HAL-based apps expect. They often never unmask anything
-  themselves; a HAL tick runs on the SysTick interrupt.
-- **`quiesce`**: stop SysTick, disable and clear every NVIC line, then
-  unmask. The app starts as if from reset, even after a launcher that left
-  sources running and pending.
-- **`masked`**: leave PRIMASK set. This is correct only for an app that
-  unmasks interrupts itself. It is never a default.
+instruction, saving the launcher's PRIMASK, and the core restores that
+PRIMASK just before the jump. What matters is the state the app inherits.
+The policy is the key `irq`, set in a profile's `[handoff]` table and
+replaceable by the app config's `[stub] irq`. Absent means `restore`. Any
+other value than the ones below is an error that names them.
 
-**Daisy defaults.** `restore` under the stock bootloader: libDaisy apps
-have handlers for what it leaves running. `restore` with no bootloader,
-which there equals the reset state.
+Built:
+- **`restore`** (the default): the launcher's PRIMASK, and the interrupt
+  sources as the launcher left them. It adds no component. With no
+  launcher, this is the reset state (unmasked, nothing enabled), which is
+  what ordinary startup code and HAL-based apps expect. They often never
+  unmask anything themselves; a HAL tick runs on the SysTick interrupt.
+- **`quiesce`**: add the component `irq_quiesce` (`src/stubs/common`, any
+  Cortex-M). It stops SysTick, clears the pending SysTick and PendSV
+  bits, then disables and clears every NVIC line (the line count comes
+  from ICTR), then runs DSB and ISB. It is a hand-off hook at order 00800,
+  before the cache maintenance, which stays last. It declares
+  `state=irq-quiet`. It does not unmask: the launcher's PRIMASK is
+  restored as in every stub. Launchers normally leave it unmasked (the
+  stock Daisy bootloader does, measured), so the app starts as if from
+  reset, even after a launcher that left sources running and pending.
+  The component is 64 bytes linked.
+
+Proposed, not built:
+- **`masked`**: leave PRIMASK set. This is correct only for an app that
+  unmasks interrupts itself. It is never a default. It needs the core to
+  skip the restore, so it is not part of this piece.
+
+**What the packer does.** For a linked stub, `quiesce` adds `irq_quiesce`
+with the reason `irq policy quiesce`. If the library has no such
+component, the pack fails and says so. `[stub] remove = ["irq_quiesce"]`
+with `irq = "quiesce"` is a contradiction and an error. `restore` adds
+nothing, but a hand-added `irq_quiesce` (`--stub-add`) is allowed, and the
+report says so. A prebuilt stub (`--stub`) cannot be given a component, so
+`quiesce` with one is an error. The report has one line, after `needs`:
+- `irq      restore: PRIMASK as the launcher left it; interrupt sources untouched`
+- `irq      quiesce (irq_quiesce): SysTick stopped, NVIC lines disabled and cleared; PRIMASK as the launcher left it`
+- `irq      restore, but irq_quiesce added: ...` (the same text as `quiesce`)
+
+The stub record has `irq=restore` or `irq=quiesce`.
+
+**Daisy defaults.** Both Daisy profiles say `irq = "restore"`. Under the
+stock bootloader, libDaisy apps have handlers for what it leaves running
+(SysTick and an IRQ line, `NOTES.md` section 4); an app without them sets
+`irq = "quiesce"`. With no bootloader, `restore` equals the reset state.
+
+**Measured by the self-test.** The app records what it was handed in
+`DIAG_APP_IRQ` (`0x38800FFC`): `0x1A000000` plus bit 0 SysTick running,
+bit 1 an NVIC line enabled, bit 2 an NVIC line pending, bit 3 an exception
+taken before its reset handler. The `quiesce-*` hardware cases must read
+exactly `0x1A000000`; `ram-stock-bl` (restore) is the control and must show
+bit 0, so the check is known to see the bootloader's SysTick.
 
 ### 13.6a The stub is transparent; deviations are declared **[tags, launcher/needs and check built 2026-12-20; the rest proposed]**
 
@@ -1264,8 +1301,9 @@ optional `[handoff]` table with two lists of tags:
   An app config may say `[stub] needs = [...]`, which replaces the
   profile's list. An app that does not use the FPU says `needs = []`.
 
-Both tables are optional; absent means empty lists. Lists replace the
-parent's under `extends`, as other profile lists do.
+Both lists are optional; absent means empty lists. Lists replace the
+parent's under `extends`, as other profile lists do. The same table also
+holds `irq`, the interrupt policy of 13.6 (a string, not a list).
 
 **The check.** For a stub linked from a library, every tag in the effective
 `needs` must be in `launcher_leaves` or in the `state` of a selected
@@ -1460,8 +1498,11 @@ The number of possible stubs grows quickly, so testing is per part:
    Components declare `state=` tags, profiles have a `[handoff]` table
    (`launcher_leaves`, `needs`), an app config may replace `needs` with
    `[stub] needs`, the linker fails when a need is unmet, and the report and
-   stub record show it all (13.6a). The interrupt policy of 13.6 is still
-   not done.
+   stub record show it all (13.6a). **[piece 3 done 2026-12-20]** The
+   interrupt policy `irq = "restore" | "quiesce"` (profile `[handoff]`, app
+   `[stub] irq`) and the component `irq_quiesce` (13.6), with board cases
+   `quiesce-*`. Step 3 is complete except the `masked` policy, which is
+   proposed only.
 4. **[done 2026-12-19]** Add the SDRAM component. Built: `ds_sdram_16mx32`
    (`src/stubs/daisy-seed`, `NOTES.md` section 10), and the profile key that
    links it only when needed: `requires = [...]` on a RAM `[memory.X]` range

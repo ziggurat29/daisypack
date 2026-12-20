@@ -76,6 +76,7 @@
  *   bringup  00500  ordinary work
  *            00600  RAM controller bring-up (after the bank clocks of 00500)
  *   handoff  00500  ordinary work
+ *            00800  interrupt quiesce (irq_quiesce), after the ordinary work
  *            00900  timing capture, near the end
  *            99999  RESERVED for the cache maintenance, which must be last:
  *                   only the core's barrier and jump follow it, so writes
@@ -104,6 +105,7 @@
 #define DP_ORD_BRINGUP_WORK 00500
 #define DP_ORD_BRINGUP_SDRAM 00600
 #define DP_ORD_HANDOFF_WORK 00500
+#define DP_ORD_HANDOFF_IRQ 00800
 #define DP_ORD_HANDOFF_TIMING 00900
 #define DP_ORD_HANDOFF_CACHE 99999
 

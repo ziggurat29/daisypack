@@ -1,0 +1,20 @@
+# Self-test app, layout "ram", behind the stock Daisy bootloader: as
+# ram-stock-bl.toml, with the irq policy "quiesce" (the stub stops SysTick and
+# the NVIC lines). Needs a stub linked from the component library (it adds
+# irq_quiesce).
+profile = "daisy-seed-stock-bl"
+
+[defaults]
+method = "lz4"
+
+[sections.".comp_table"]
+verify = true
+
+[sections.".rand_table"]
+method = "stored"       # incompressible: LZ4 would only expand it
+
+[sections.".data"]      # load image of .data (VMA DTCM, LMA AXI SRAM)
+verify = true
+
+[stub]
+irq = "quiesce"

@@ -36,10 +36,18 @@
 #define DS_DIAG_FAIL_ADDR 0x38800FF0u   /* stub failure hook: FAIL_BASE | reason */
 #define DS_DIAG_CYCLES_ADDR 0x38800FF4u /* timing stubs: DWT cycles, entry to hand-off */
 #define DS_DIAG_APP_ADDR 0x38800FF8u    /* selftest app: APP_PASS, or APP_FAIL_BASE | check */
-#define DS_DIAG_RESERVED_ADDR 0x38800FFCu /* reserved, 0 */
+#define DS_DIAG_APP_IRQ_ADDR 0x38800FFCu /* selftest app: IRQ_BASE | the interrupt state it was handed */
 #define DS_DIAG_FAIL DS_REG32(DS_DIAG_FAIL_ADDR)
 #define DS_DIAG_CYCLES DS_REG32(DS_DIAG_CYCLES_ADDR)
 #define DS_DIAG_APP_RESULT DS_REG32(DS_DIAG_APP_ADDR)
+#define DS_DIAG_APP_IRQ DS_REG32(DS_DIAG_APP_IRQ_ADDR)
+/* DIAG_APP_IRQ: IRQ_BASE | bits. The bits are what the app found at its first
+ * instruction (the stub's hand-off), or an exception taken before that. */
+#define DS_DIAG_IRQ_BASE 0x1A000000u
+#define DS_DIAG_IRQ_SYSTICK 0x1u /* SYST_CSR.ENABLE was set */
+#define DS_DIAG_IRQ_ENABLED 0x2u /* some NVIC_ISER word was nonzero */
+#define DS_DIAG_IRQ_PENDING 0x4u /* some NVIC_ISPR word was nonzero */
+#define DS_DIAG_IRQ_EARLY 0x8u   /* an exception handler ran before Reset_Handler */
 #define DS_DIAG_FAIL_BASE 0xFA110000u
 #define DS_DIAG_APP_PASS 0x600DF00Du
 #define DS_DIAG_APP_FAIL_BASE 0xBAD00000u

@@ -36,7 +36,8 @@ The cases, for each profile (`no-bl` first, then `stock-bl`):
 
 | Case | Self-test layout | Stub | Expected |
 |---|---|---|---|
-| `ram-<p>`, `mixed-<p>` | `ram`, `mixed` | the profile's stub | app passes |
+| `ram-<p>`, `mixed-<p>` | `ram`, `mixed` | the profile's stub | app passes; `DIAG_APP_IRQ` is shown. `ram-stock-bl` is the control for `quiesce-*`: it needs some bit 0..3 set (something left live reached the app), or it fails. Not bit 0 alone: the bootloader's SysTick tick is usually taken at the hand-off, and the app's handler stops SysTick before `Reset_Handler` looks, so the board shows `0x1A00000A` [measured 2026-12-20] |
+| `quiesce-<p>` | `ram` (config `ram-quiesce-<p>.toml`: `[stub] irq = "quiesce"`) | the profile's stub plus `irq_quiesce`, linked (the prebuilt variants have none: skipped with `--linked prebuilt`) | app passes, and `DIAG_APP_IRQ` is exactly `0x1A000000` (nothing live, no early handler) |
 | `ram-<p>-timing`, `mixed-<p>-timing` | `ram`, `mixed` | plus `ds_timing` | app passes; cycle count shown |
 | `regions-<p>` | `regions` | the profile's stub | app passes |
 | `sdram-<p>` | `sdram` | the profile's stub plus `ds_sdram_16mx32` (linked because a row loads into SDRAM; the prebuilt variant is `-sdram`) | app passes |
@@ -216,6 +217,12 @@ the runner does not check it.
 | `DIAG_FAIL` | `0x38800FF0` | `0` | `0xFA110005` (table CRC) | - |
 | `DIAG_CYCLES` | `0x38800FF4` | printed (`-timing`, `simlc`, `nomaint` stubs) | - | - |
 | `DIAG_APP_RESULT` | `0x38800FF8` | `0x600DF00D` | `0` (app never ran) | anything but `0x600DF00D` |
+| `DIAG_APP_IRQ` | `0x38800FFC` | shown; `quiesce-*`: `0x1A000000`; `ram-stock-bl`: bit 0 set | - | - |
+
+`DIAG_APP_IRQ` is `0x1A000000` plus what the app found at its first
+instruction: bit 0 SysTick running, bit 1 an NVIC line enabled, bit 2 an NVIC
+line pending, bit 3 an exception taken before its reset handler (the app's
+`Quiet_Handler` sets it). Only `quiesce-*` and `ram-stock-bl` fail on it.
 | `boot_info` | `0x38800000` | `no-bl`: `status` 0, `version` 3 | - | - |
 
 `0xBAD00000 | n` in `DIAG_APP_RESULT` means that self-test check `n`

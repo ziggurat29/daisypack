@@ -43,7 +43,16 @@ BOOT_INFO_VERSION = BKPSRAM + 0x8
 DIAG_FAIL = 0x38800FF0
 DIAG_CYCLES = 0x38800FF4
 DIAG_APP_RESULT = 0x38800FF8
-DIAG_RESERVED = 0x38800FFC
+DIAG_APP_IRQ = 0x38800FFC
+# DIAG_APP_IRQ: the interrupt state the app was handed (selftest.c)
+IRQ_BASE = 0x1A000000
+IRQ_SYSTICK = 0x1     # SysTick running
+IRQ_ENABLED = 0x2     # an NVIC line enabled
+IRQ_PENDING = 0x4     # an NVIC line pending
+IRQ_EARLY = 0x8       # an exception ran before the app's reset handler
+IRQ_BITS = ((IRQ_SYSTICK, "SysTick running"), (IRQ_ENABLED, "NVIC line enabled"),
+            (IRQ_PENDING, "NVIC line pending"),
+            (IRQ_EARLY, "exception before reset handler"))
 RCC_AHB2ENR = 0x580244DC          # RM0433: RCC base 0x58024400 + 0xDC
 RCC_AHB2ENR_D2SRAM_ALL = 7 << 29  # D2SRAM1EN, D2SRAM2EN, D2SRAM3EN
 RCC_AHB4ENR = 0x580244E0
@@ -154,6 +163,20 @@ class Case:
     # variant has to name them itself: the packer can only warn.) Also the
     # decoder the rows' method needs (dec_deflate_tab), likewise linked unasked.
     needs: tuple = ()
+    # The app config is tests/apps/selftest/<cfg>-<profile>.toml instead of
+    # <layout>-<profile>.toml, when cfg is set
+    cfg: str = ""
+    # The interrupt policy the config asks for ("quiesce"): the prebuilt
+    # variants do not have irq_quiesce, so the case needs a linked stub
+    irq: str = ""
+    # What DIAG_APP_IRQ must show (it is only shown for the other cases):
+    # "quiet": exactly IRQ_BASE, nothing live and no early handler
+    # "live": something the stock bootloader left live was seen: a running
+    # SysTick, an enabled or pending line, or an exception taken before the
+    # app's Reset_Handler (the control that proves the word can see it). Not
+    # SysTick alone: its tick is usually taken at the hand-off, and the app's
+    # handler then stops it before Reset_Handler looks [measured 2026-12-20]
+    irq_check: str = ""
 
     @property
     def timing(self):
@@ -173,7 +196,7 @@ class Case:
 
     @property
     def config(self):
-        return f"tests/apps/selftest/{self.layout}-{self.profile}.toml"
+        return f"tests/apps/selftest/{self.cfg or self.layout}-{self.profile}.toml"
 
     @property
     def packed(self):
@@ -188,6 +211,8 @@ class Case:
                    "table_crc": "stub must fail: table_crc corrupted",
                    "no_pass": "negative control: app must NOT pass"}[self.expect]
         extra = f"; {self.what}" if self.what else ""
+        if self.irq:
+            extra += f"; irq = {self.irq} (needs a linked stub)"
         return f"{self.layout} layout, stub {self.variant}; {outcome}{extra}"
 
 
@@ -212,13 +237,25 @@ def all_cases():
         for layout in ("ram", "mixed"):
             for timing in (False, True):
                 name = f"{layout}-{prof}" + ("-timing" if timing else "")
+                control = prof == "stock-bl" and layout == "ram" and not timing
                 out.append(Case(name, prof, layout,
                                 "-timing" if timing else "",
-                                ("ds_timing",) if timing else ()))
+                                ("ds_timing",) if timing else (),
+                                irq_check="live" if control else "",
+                                what="control for the irq cases: what the "
+                                     "bootloader left live must reach the app"
+                                     if control else ""))
         out.append(Case(f"regions-{prof}", prof, "regions",
                         what="rows in every RAM, at RAM edges, odd, zero-filled"))
         # rows in the SDRAM: the stub brings up the FMC (ds_sdram_16mx32, which the
         # profile's [memory.sdram] requires)
+        # the interrupt policies (design 13.6): the app records the interrupt
+        # state it was handed in DIAG_APP_IRQ. Under quiesce nothing may be
+        # live; the plain stock-bl case is the control that shows the
+        # bootloader's SysTick, so the check is known to be able to see it.
+        out.append(Case(f"quiesce-{prof}", prof, "ram", cfg="ram-quiesce",
+                        irq="quiesce", irq_check="quiet",
+                        what="the app must see nothing live and no early handler"))
         out.append(Case(f"sdram-{prof}", prof, "sdram", "-sdram", needs=("ds_sdram_16mx32",),
                         what="rows in SDRAM: lz4, stored, odd, 1 MiB zero, last byte"))
         out.append(Case(f"sdram-reinit-{prof}", prof, "sdram-reinit", "-sdram",
@@ -469,10 +506,22 @@ class Diag:
     cycles: int
     app: int
     words: dict = field(default_factory=dict)   # the guard words read back
+    irq: int = None    # DIAG_APP_IRQ; None: not read
+
+    def irq_state(self):
+        """Text for DIAG_APP_IRQ: the word, and what its bits say."""
+        if self.irq is None:
+            return None
+        if self.irq & 0xFF000000 != IRQ_BASE:
+            return f"{_h(self.irq)} (not written)"
+        bits = [n for b, n in IRQ_BITS if self.irq & b]
+        return f"{_h(self.irq)} ({', '.join(bits) or 'nothing live'})"
 
     def lines(self):
         out = [f"app {_h(self.app)}  fail {_h(self.fail)}  boot_info status "
                f"{_h(self.status)} version {self.version}"]
+        if self.irq is not None:
+            out.append(f"irq {self.irq_state()}")
         if self.cycles:
             out.append(f"cycles {self.cycles:,} ({self.cycles * 1000.0 / CORE_HZ:.3f} ms "
                        f"at {CORE_HZ // 1_000_000} MHz)")
@@ -609,7 +658,7 @@ class Runner:
                 args += ["-w32", _h(inside[-1]), _h(POISON)]
         if unknown:
             args += ["-w32", "<each row's first, last and every 1 KiB word, and the guard words>", _h(POISON)]
-        for a in (DIAG_FAIL, DIAG_CYCLES, DIAG_APP_RESULT, DIAG_RESERVED):
+        for a in (DIAG_FAIL, DIAG_CYCLES, DIAG_APP_RESULT, DIAG_APP_IRQ):
             args += ["-w32", _h(a), _h(0)]
         status, version = prof.arm_boot_info
         args += ["-w32", _h(BOOT_INFO_STATUS), _h(status)]
@@ -642,7 +691,11 @@ class Runner:
         if missing:
             raise RunnerError("could not parse the -r32 output for "
                               + ", ".join(_h(a) for a in missing))
-        return Diag(*(w[a] for a in need), words={a: w[a] for a in gwords})
+        if DIAG_APP_IRQ not in w:
+            raise RunnerError(f"could not parse the -r32 output for "
+                              f"{_h(DIAG_APP_IRQ)}")
+        return Diag(*(w[a] for a in need), words={a: w[a] for a in gwords},
+                    irq=w[DIAG_APP_IRQ])
 
     def run_and_read(self, prof, poison=(), guards=()):
         """Reset, wait, read. With no --settle, while neither the app nor the
@@ -691,6 +744,14 @@ def verdict(case, d):
             why.append(f"boot_info (status {_h(d.status)}, version {d.version}), "
                        f"expected (status {_h(want[0])}, version {want[1]}) "
                        f"written at the hand-off")
+        if d.irq is not None and case.irq_check == "quiet" and d.irq != IRQ_BASE:
+            why.append(f"irq = quiesce left the interrupt state {d.irq_state()}; "
+                       f"expected {_h(IRQ_BASE)} (nothing live)")
+        elif d.irq is not None and case.irq_check == "live" and not (
+                d.irq & 0xFF000000 == IRQ_BASE and d.irq & 0xFF):
+            why.append(f"control: the stock bootloader leaves SysTick and an "
+                       f"IRQ line live, but irq is {d.irq_state()}; the irq "
+                       f"check could not see it")
         ok = not why
         if case.timing and not d.cycles:
             why.append("note: the timing stub left no cycle count")
@@ -787,6 +848,10 @@ def pack_case(case, r, linked=False, via_unpack=False):
 
 def run_case(case, r, bootloader, no_board, linked=False, via_unpack=False):
     prof = PROFILES[case.profile]
+    if case.irq and linked is False:
+        return Result(case, "SKIP", [f"irq = {case.irq} needs a linked stub "
+                                     f"(the prebuilt variants have no "
+                                     f"irq_quiesce); use --linked glue or table"])
     if (prof.target == "qspi" and bootloader is None and not no_board
             and r.flash_state != "bootloader"):
         return Result(case, "SKIP", ["DAISYPACK_BOOTLOADER_HEX is not set"])

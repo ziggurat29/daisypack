@@ -392,6 +392,23 @@ static void app_main(void)
 void Reset_Handler(void)
 {
     uint32_t *s = &_sidata, *d = &_sdata;
+    uint32_t irq = DS_DIAG_IRQ_BASE;
+
+    /* What the stub handed over, before this app touches anything: recorded
+     * in DIAG_APP_IRQ for the runner (the irq policies, design 13.6).
+     * Quiet_Handler may already have set the early bit, so read-modify-write. */
+    if (*(volatile uint32_t *)0xE000E010u & 1u) { /* SYST_CSR.ENABLE */
+        irq |= DS_DIAG_IRQ_SYSTICK;
+    }
+    for (uint32_t i = 0; i < 8; i++) {
+        if (((volatile uint32_t *)0xE000E100u)[i]) { /* NVIC_ISER */
+            irq |= DS_DIAG_IRQ_ENABLED;
+        }
+        if (((volatile uint32_t *)0xE000E200u)[i]) { /* NVIC_ISPR */
+            irq |= DS_DIAG_IRQ_PENDING;
+        }
+    }
+    DS_DIAG_APP_IRQ |= irq;
 
     /* A launcher may hand over with interrupts unmasked, SysTick running and
      * peripheral IRQs enabled and pending (the stock Daisy bootloader does
@@ -433,6 +450,7 @@ void Quiet_Handler(void)
 
     __asm__ volatile("mrs %0, ipsr" : "=r"(ipsr));
     ipsr &= 0x1FFu;
+    DS_DIAG_APP_IRQ |= DS_DIAG_IRQ_BASE | DS_DIAG_IRQ_EARLY; /* see Reset_Handler */
     if (ipsr == 15u) {
         *(volatile uint32_t *)0xE000E010u = 0;        /* SYST_CSR */
         *(volatile uint32_t *)0xE000ED04u = 1u << 25; /* ICSR.PENDSTCLR */

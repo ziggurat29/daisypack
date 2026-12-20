@@ -51,7 +51,7 @@ defines are in `daisy_seed_diag.h`.
 | `0x38800FF0` | `DIAG_FAIL` | failure hook | `0xFA110000 \| reason` (reasons: `daisypack_stub.h`) |
 | `0x38800FF4` | `DIAG_CYCLES` | `-timing` hand-off hook | DWT cycles, entry hook to hand-off |
 | `0x38800FF8` | `DIAG_APP_RESULT` | the self-test app | `0x600DF00D` pass, or `0xBAD00000 \| check` |
-| `0x38800FFC` | reserved | nobody | 0 |
+| `0x38800FFC` | `DIAG_APP_IRQ` | the self-test app | `0x1A000000 \| bits`: the interrupt state the stub handed over (bit 0 SysTick running, 1 an NVIC line enabled, 2 an NVIC line pending, 3 an exception ran before the app's reset handler) |
 
 libDaisy's `boot_info` is at `0x38800000` (`NOTES.md`, section 7).
 

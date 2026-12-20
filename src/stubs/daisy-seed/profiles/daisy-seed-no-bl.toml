@@ -14,6 +14,9 @@ components = ["ds_d2sram_clock", "ds_boot_info", "ds_fpu_enable",
 # component ds_fpu_enable meets it.
 [handoff]
 launcher_leaves = []
+# the stub hands over the launcher's interrupt state as it is (here the reset
+# state, nothing live); an app may set `[stub] irq = "quiesce"`.
+irq = "restore"
 
 [memory.flash]
 available = true

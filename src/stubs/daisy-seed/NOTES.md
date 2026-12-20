@@ -342,13 +342,15 @@ keys, roles, the rule for multiply defined symbols) is documented in
 | `ds_boot_info` | handoff 500 | | |
 | `ds_fpu_enable` | handoff 510 | | |
 | `ds_timing` | entry 900, handoff 900 | | |
+| `irq_quiesce` (generic, `../common/`; 64 B linked; in no variant, a linked stub gets it from `irq = "quiesce"`) | handoff 800 | | none |
 | `ds_fail_dfu` | none | `daisypack_fail` (no default) | |
 | `ds_fail_blink` | none | `daisypack_fail` (no default) | none (the LED, PC7, and the blink rate are constants) |
 | `ds_probe` | entry 110 | | |
 | `ds_sim_launcher_caches` | entry 100 | | |
 
 Generic: `head`, `core`, `crc32`, `fill`, `dec_stored` (method 1), `dec_zero`
-(method 4), `dec_lz4` (method 2), and `dispatch` (the table walk; `ld`
+(method 4), `dec_lz4` (method 2), `irq_quiesce` (the `quiesce` interrupt
+policy, above), and `dispatch` (the table walk; `ld`
 builds only, the packer's linker generates its own).
 
 Variants (component lists; the generic ones, `ds_bkp`, `ds_d2sram_clock` and
@@ -371,8 +373,8 @@ Variants (component lists; the generic ones, `ds_bkp`, `ds_d2sram_clock` and
 - entry: `ds_sim_launcher_caches` (100), `ds_probe` (110), `ds_cache_enable`
   (200), `ds_timing` (900);
 - bring-up: `ds_d2sram_clock` (500), `ds_sdram_16mx32` (600, only when linked);
-- hand-off: `ds_boot_info` (500), `ds_fpu_enable` (510), `ds_timing` (900),
-  `ds_cache_handoff` (99999). (`ds_fpu_enable` was 500 and came after
+- hand-off: `ds_boot_info` (500), `ds_fpu_enable` (510), `irq_quiesce` (800,
+  only with `irq = "quiesce"`), `ds_timing` (900), `ds_cache_handoff` (99999). (`ds_fpu_enable` was 500 and came after
   `ds_boot_info` by name only; check-library refuses that, so it is 510: the
   same order, now stated.)
 
