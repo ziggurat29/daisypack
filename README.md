@@ -9,7 +9,8 @@ place as XIP or constants, where other parts are decompressed to RAM for
 faster execution or whatever is the motivation.
 
 (The name is interim: the tool is meant to be board-agnostic, with the Daisy
-Seed as its first target profile.)
+Seed as its first target profile. Its scope is Cortex-M, ARMv7-M and later;
+see section 1 and 13.13 of the design.)
 
 
 ## Status
@@ -32,10 +33,13 @@ takes a prebuilt one. The design is
 
 ## What is vended
 
-The vended form is not this repo. It is a bundle: `daisypack.py` (one file,
-stdlib only), plus a TOML per profile and one stub component library per
-platform. It is built
-into `dist/` and attached to GitHub releases.
+The vended form is not this repo. It is the tool, `daisypack.py` (one file,
+stdlib only), plus one zip per platform, a platform bundle. A bundle holds the
+stub component objects, the profiles and a manifest (design 13.8; user guide
+section 5a). `daisypack bundle` makes one from the component library the
+build produces, and `pack --bundle`, `$DAISYPACK_BUNDLES` or a `bundles/`
+directory beside the tool use it. Bundles are built into `dist/` and attached
+to GitHub releases.
 
 ## Clone
 

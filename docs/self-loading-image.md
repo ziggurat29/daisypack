@@ -60,6 +60,15 @@ The tool is generic Cortex-M. Everything specific to a board, its bootloader
 or its runtime library lives in that board's target profiles (section 4.2).
 The first board supported is the Daisy Seed (STM32H750).
 
+**Scope: Cortex-M, ARMv7-M and later [decided 2026-12-20].** The core
+assumes a 32-bit ARM ELF, Thumb relocations in the stub linker, the
+Cortex-M vector table and a hand-off that sets MSP and VTOR. ARMv6-M parts
+(Cortex-M0, M0+) are out of scope for now: VTOR is absent or optional
+there. Other architectures (Xtensa, RISC-V) are not a new platform but a
+new architecture; they would be a sibling project that reuses this design
+and the CPU-independent part of the host tool, not a plug-in (section
+13.13). The name stays `daisypack`; the docs state the scope.
+
 ## 2. Where the responsibility lives **[decided]**
 
 **Self-loading is a fact of the application's startup, not a bootloader
@@ -854,6 +863,12 @@ relative to the profile), so the bundle needs no options at pack time. The
 stub for each image is linked from it then (13.4); there is no stub ELF per
 profile.
 
+**Revised 2026-12-20:** the layout above is how the repo and a local
+`dist/` looked before. The vended form is one zip per platform, holding the
+component objects as loose `.o` files, the profiles and a manifest; the
+`.a` stays a build output. `daisypack bundle` makes it, and `--bundle`,
+`$DAISYPACK_BUNDLES` and `<tool dir>/bundles` find it. Built; see 13.8.
+
 - **How it is published.** The bundle is built into `dist/` (gitignored) and
   attached to a GitHub release, once its stubs have been verified on
   hardware. No prebuilt binaries are committed, and that still holds for the
@@ -954,9 +969,11 @@ Status: proposed 2026-12-18. Steps 1 and 2 of 13.10 were built and made the
 default on 2026-12-19: the stub is linked at pack time from a component
 library, and the one-prebuilt-stub-per-profile model of sections 4.2, 5.2 and
 11.1 is now only the override (`pack --stub`). What 13.3, 13.4, 13.7 and
-13.9 say is what the code does; 13.5 (a platform module), the hand-off
-policies of 13.6, 13.8 (bundle form) and 13.11 on are still proposals, and
-are tagged where they differ.
+13.9 say is what the code does. The interrupt policies of 13.6 are built
+(`masked` is not), and so is part of 13.6a. 13.5 (a platform module) is a
+reserved slot, not built; 13.8 (bundle form) is built;
+13.11 and 13.12 are still proposals. 13.13 is a survey, not a design. Each
+is tagged where it differs from the code.
 
 ### 13.1 Why
 
@@ -1201,6 +1218,26 @@ ds_cache_ic = 0           # a parameter of the ds_cache_enable component
 Removing a component that another component requires is an error, which
 names both. The report marks every override.
 
+**Status of the module [decided 2026-12-20]: slot reserved, not built.**
+So far every platform decision has fit in data: the profile's lists and
+tables, and the keys added for them (`requires` on a memory range,
+`[handoff]` with `launcher_leaves`, `needs` and `irq`). Each such key is a
+general idea that any Cortex-M platform reuses, so adding it to the core
+has been cheap. The cost is real all the same: a new kind of decision
+means a new tool version, which is what a module was meant to avoid. The
+second-platform survey (13.13) found no board in its list that needs logic
+the data cannot hold. So:
+- Platforms stay described in TOML. A new key is added to the core only
+  when it is a general idea.
+- The bundle manifest (13.8) records the tool interface version it needs,
+  and reserves the key `module`, which this tool refuses. The first time a board needs logic that no
+  general key covers (parameters computed from a target, component choices
+  from ELF facts that `requires` cannot express, variant-specific checks),
+  the module is built then, with a narrow interface: adjust the component
+  choice, add checks. Not before.
+- A module would be host code inside a package. Loading it would be trusted
+  exactly like running the packer, and the user guide would say so.
+
 ### 13.6 Interrupts at the hand-off **[restore and quiesce built 2026-12-20; masked proposed]**
 
 The stub always runs masked: the head masks interrupts on its first
@@ -1361,11 +1398,13 @@ off.
   explained. (Reasons that depend on the app ELF's facts, such as "app is
   hard-float", belong to the proposed 13.5 and do not exist yet.)
 - **Recorded in the output.** A non-loaded section, `.daisypack.stub`, in the
-  output ELF holds the same facts as `key=value` text: the library and its
-  CRC-32, the stub's id, the link options, the stub's size, stack and methods,
+  output ELF holds the same facts as `key=value` text: the library, its
+  members CRC-32 (`library_members_crc32`, 13.8) and its CPU (`cpu`), the
+  stub's id, the link options, the stub's size, stack and methods,
   each component with its name and version, why it is in, the hooks,
   the decoders, the parameter values with their sources, the stack rule and
-  any unsafe flag. (The bundle's name and version are not recorded yet.)
+  any unsafe flag. (The bundle's name and version are not recorded: a
+  bundle packs to the same bytes as the `.a` it was made from.)
   `info` prints it under `stub record (.daisypack.stub):`, after the image
   checks, so an image can always be traced to what built it. A stub given
   with `--stub` has no such record. An image with nothing to load has no stub
@@ -1439,22 +1478,144 @@ other symbols) and warns that a repack may differ. `info` says which kind an
 image is. An app packed with nothing to load is the app, and `unpack`
 refuses it as not a packed image.
 
-### 13.8 Packaging **[open]**
+### 13.8 Packaging **[decided 2026-12-20; built 2026-12-20]**
 
-The proposal is one file per platform, a **bundle**: a zip holding:
-- the component library (`.a`);
-- the platform module;
-- the profiles;
-- a manifest with versions.
+A platform is vended as one file, a **bundle**: a zip holding
+- `objects/*.o`: the component objects, loose;
+- `profiles/*.toml`;
+- `manifest.toml`: the platform's name and version, the tool interface
+  version it needs, the CPU its objects are built for, and the key `module`
+  (13.5), which this tool refuses.
 
-The packer reads it in memory. Python can import the module straight from
-the zip (`zipimport`, in the stdlib), so nothing is extracted. During
-development the packer reads the same layout from a directory, through the
-same interface.
+The new tool version is vended separately from bundles. A board gets a new
+bundle, not a new tool, as long as its needs fit the existing keys (13.5).
 
-**Trust.** A bundle contains code that the packer runs. Loading one is
-exactly as trusted as running the packer itself, and the user guide will
-say so.
+**Why loose objects, not the `.a` inside the zip.** The packer never used
+the archive's symbol index: it reads the members as (name, bytes) and picks
+them by their `.daisypack.comp` metadata. Control is per object either way.
+Inside a zip, the `.a` would be a second container with nothing to add: the
+zip already carries names, a CRC per entry and compression (`ar` does not
+compress, and the objects are mostly metadata and debug sections). Loose
+objects can also be listed and swapped without an archiver.
+
+**The `.a` stays the build output.** The Makefile, `check-library`, the
+`ld`-built reference variants and the developer workflow keep using it.
+The bundle is made from it at release time.
+
+**One loader, three forms [built].** `load_library` accepts an `.a`, a
+bundle directory, or the same layout in a zip, and tells them apart by what
+the path is (a directory) or starts with (`!<arch>` or `PK`). All three
+produce the same list of (name, bytes), and then the same component parsing.
+A zip is read in memory with `zipfile`; nothing is extracted, and an entry
+whose name is absolute or has a `..`, a backslash or a drive colon is
+refused. A directory or zip without `manifest.toml` is refused. The
+directory form is for development (a test builds one by unzipping a bundle).
+`--stub-library`, `check-library` and `info` take all three forms.
+
+**Layout [built].** The directory and the zip are the same:
+
+```
+manifest.toml
+objects/NAME.o
+profiles/NAME.toml
+```
+
+Every object the manifest lists must exist, and an `objects/*.o` that the
+manifest does not list is an error, as is any other entry.
+
+**The manifest [built].** All keys are required, and unknown keys are
+errors:
+- `bundle_format = 1`: this layout.
+- `tool_interface = 1`: the interface the bundle needs. A tool refuses a
+  higher number than its own, and the message names both.
+- `platform`, `version`: strings, for people and `info`.
+- `library`: the file name of the library the bundle stands in for
+  (`daisy-seed.a`). A profile in the bundle that names another `stub_library`
+  is an error (compared by file name), and the record's `library=` and the
+  report's `linked` line use this name, so a bundle packs to the same bytes as
+  its `.a`.
+- `cpu`: the CPU of the objects, as `v7E-M`, `v7E-M+fp`, or `none` when no
+  object carries build attributes. It is derived from the objects when the
+  bundle is made, never typed, and the loader checks it against the objects.
+- `objects`: the list of `objects/NAME.o`, in the order of the original
+  archive. The loader keeps that order. No dependence on it was found: the
+  four option sets tried (default, `--stub-ld-order`, `--stub-table`, and all
+  three flags) pack the same bytes from a reversed manifest.
+- `module`: refused with `platform modules are not supported by this tool
+  (manifest names module ...)`. The key is reserved (13.5).
+
+**Finding bundles [built].** A bundle's profiles are found like any profile.
+The search order, first match wins:
+1. `--profile-dir` directories;
+2. `--bundle PATH` (repeatable): a zip or a directory;
+3. `$DAISYPACK_PROFILES` directories;
+4. `$DAISYPACK_BUNDLES`: each entry a bundle, or a directory of bundles;
+5. `<tool dir>/profiles`;
+6. `<tool dir>/bundles`: each `*.zip`, and each sub-directory holding a
+   manifest.
+
+A bundle is opened when the search first reaches it. The report has a
+`profile` line saying where the profile came from: a file path, or the bundle
+path and the member (`profiles/NAME.toml`). `extends` in a bundle profile
+searches the same bundle first, then the order above.
+
+**A bundle profile links its own bundle's objects [built].** When the profile
+in force came from a bundle and names `stub_library`, the library is that
+bundle's objects, found with no path. A profile in a bundle may not use a
+prebuilt `stub`. An explicit `--stub-library` or `--stub` overrides as
+before.
+
+**Making one [built].** `daisypack bundle --stub-library LIB.a
+--profile-dir DIR --platform NAME --version V -o OUT.zip`:
+- it loads the library and refuses it if `check-library` would fail
+  (including objects built for a non-M profile);
+- every `*.toml` in the directory goes through the normal profile parser; one
+  that does not parse, names a different library, or uses a prebuilt stub is
+  refused;
+- the zip is reproducible: `manifest.toml`, then the objects in archive
+  order, then the profiles sorted by name, deflated, with fixed timestamps
+  (1980-01-01), permissions and creator. Two builds give the same bytes.
+  Profiles are copied byte for byte;
+- the result is read back and its members CRC compared.
+Only `.zip` output is made.
+
+**The library CRC is form-independent [built].** The provenance record's
+key is now `library_members_crc32` (it was `library_crc32`, a CRC over the
+`.a` file's bytes). It is a CRC-32 over the members sorted by name, each as
+its name in UTF-8, a NUL, its length (4 bytes, little-endian) and its bytes,
+so the same library reports the same CRC whichever form it came in. Records
+made before this change carry the old key and stay traceable by their stub
+CRC and id. Nothing in the tool reads the key back; `info` prints it with
+the rest of the record. The record also has `cpu=` (below).
+
+**Checks at load [built].** The packer refuses a bundle whose manifest asks
+for a newer tool interface than it has, and refuses a library, in any form,
+that would not run on the app's core (13.13 item 3).
+
+*The CPU check.* Each object's `.ARM.attributes` section is parsed (format
+`A`, the `aeabi` vendor subsection, file-scope attributes; tags 4 and 5 and
+odd tags above 32 are strings, 32 is a number and a string, the rest are
+ULEB128). Three are used: `Tag_CPU_arch` (6), `Tag_CPU_arch_profile` (7) and
+`Tag_FP_arch` (10). The library's CPU is the newest architecture among its
+objects, with FP if any object uses it. Every object must be M profile or
+state none; `v6-M`, `v6S-M` and `v8-M.baseline` are out of scope (section 1).
+`pack` then refuses:
+- a library newer than the app (`v7-M` runs on `v7E-M`, not the reverse;
+  `v8-M.mainline` is newer than both);
+- a library that uses FP with an app that does not;
+- an app on an out-of-scope or non-M architecture.
+The report has one `cpu` line: `library v7E-M, app v7E-M: ok`, or `not
+checked: app has no ARM build attributes` (the pack goes on), or `not
+checked: library has no ARM build attributes`, or `not checked: prebuilt
+stub`. Measured: all 26 objects of the Daisy Seed library and all 12
+self-test apps are `v7E-M`, profile M, and none carries a `Tag_FP_arch`, so
+the library CPU is `v7E-M` with no FP and every pair passes. (The FP rule is
+tested with synthetic objects only.)
+
+**Trust.** A bundle contains code for the target only; the host runs nothing
+from it, and this tool refuses a bundle that names a module. Should a module
+ever be added, loading such a bundle is exactly as trusted as running the
+packer itself, and the user guide will say so.
 
 ### 13.9 Testing **[decided; built, except where marked]**
 
@@ -1522,7 +1683,12 @@ The number of possible stubs grows quickly, so testing is per part:
    against LZ4 are in section 9.
 6. **[done 2026-12-19]** Measure the I-cache component for decoding from
    QSPI: see section 9 and the Daisy Seed `NOTES.md` section 8.
-7. Decide the bundle form (13.8).
+7. **[done 2026-12-20]** The bundle form (13.8): a zip of loose objects,
+   profiles and a manifest, one loader for `.a`, directory and zip, the
+   `bundle` command, bundle search (`--bundle`, `$DAISYPACK_BUNDLES`,
+   `<tool dir>/bundles`), the form-independent library CRC
+   (`library_members_crc32`) and the CPU check. The module slot is reserved
+   and refused, not built (13.5); scope Cortex-M (section 1, 13.13).
 
 Sources (13.11) come after all of these.
 
@@ -1738,3 +1904,103 @@ design]:**
 - Keep the format's version and extension rules (spare row fields, header
   size) so later fields, such as a source id or relocations, fit without
   breaking old readers.
+
+### 13.13 A second platform, on paper **[survey 2026-12-20; not measured]**
+
+Status: a thought exercise, to test where the platform boundary sits
+(13.5) and what the core still lacks. Chip facts are from datasheets, not
+measured. Nothing here is built.
+
+**The question.** Platforms are described in TOML profiles and a library of
+target code, with no host-side module. Is that enough, or has the tool
+become specific to its first board? A search of `daisypack.py` finds no
+board addresses, part names or component names: the board lives entirely
+in the profiles and the library. The open question is whether other boards
+need logic that data cannot express.
+
+**Candidates.**
+
+| Board | Core | Flash / RAM / external | Fit |
+|---|---|---|---|
+| STM32F746 Discovery | M7 | 1 MB / 320 KB / 16 MB QSPI, 8 MB SDRAM | fits; needs a multi-region image |
+| STM32F411 Black Pill | M4F | 512 KB / 128 KB / optional SPI flash, not mapped | fits; SPI flash needs sources (13.11) |
+| STM32F103 Blue Pill | M3 | 64-128 KB / 20 KB / none | fits; little value |
+| ESP32 classic, ESP32-CAM | Xtensa LX6 | external flash via MMU; PSRAM (data only) | out of scope: another architecture |
+| ESP32-S3 N16R8 | Xtensa LX7 | 16 MB flash, 8 MB PSRAM (executable) | out of scope: another architecture |
+
+**STM32F746 Discovery.** The closest to the Seed, and the one that shows
+the largest gap. No bootloader brings up the QSPI, so the stub must start
+from internal flash, bring the QSPI up, and only then read rows from it.
+Today a profile has one `[region]`; this board needs an image across two
+non-volatile regions, with the header and table in the one mapped at reset,
+and a bring-up component that runs before any row in the other is read.
+The rest is ordinary: F7 clock and SDRAM components, the same cache
+hand-off (also an M7), scratch in DTCM, and the board's fixed SDRAM timing
+as parameters.
+
+**STM32F411 Black Pill.** No memory-mapped external memory, so the use is a
+compressed image in internal flash, unpacked into RAM: code that runs from
+RAM, stored compressed, within 128 KB. If the optional SPI flash is fitted,
+reading from it is exactly a source (13.11). The profile is a `no-bl` style
+one at the reset address, or one placed after a UF2 or DFU bootloader.
+
+**STM32F103 Blue Pill.** It works like the Black Pill, but neither feature
+pays much:
+- The app's own startup already copies `.data` and zeroes `.bss`, and the
+  usual RAM-function attributes put those functions into `.data`, so they
+  are copied anyway.
+- There is one RAM bank, so there is nothing to place elsewhere.
+- Compression is capped by RAM: only what fits in 20 KB (with the stub's
+  stack and the decoder's work area) can be unpacked, so at most a few KB
+  of flash are saved, while the stub costs a few hundred bytes of 64 KB.
+The FPU and cache components do not apply. The generic ones (LZ4, deflate,
+CRC, `irq_quiesce`) carry over once built for the M3.
+
+**ESP32 classic, ESP32-CAM, ESP32-S3.** Not a new platform but a new
+architecture. The core assumes Cortex-M in the stub linker (Thumb
+relocations), the ELF facts, how it finds the vectors and the reset
+handler, and the hand-off (MSP, VTOR). Xtensa relocations are hard (literal
+pools, `L32R`). The boot model differs too: the ROM loads a second-stage
+bootloader, which loads the app's segments from an `esp-image` file (not
+an ELF), with flash mapped through the MMU in 64 KB pages. That loader
+already copies RAM segments, so a compressing loader belongs in or beside
+it, not in a stub after it. PSRAM on the classic part holds data only; the
+S3 can execute from it, so it is the more interesting of the two. Low
+value, high cost.
+
+**Where the value lies, by part size.**
+- **Large parts with several RAM regions** (F3/F4 CCM; F7/H7 ITCM, DTCM
+  and D2; external SDRAM): both features pay. Zero and stored rows place
+  and fill sections in banks that vendor startup code ignores, with no app
+  code, and compression saves flash.
+- **Mid-size parts** (F411-class): compression of what runs from RAM.
+- **Small single-bank parts** (F103-class): little. Supported because the
+  generic components cost nothing to rebuild, not as a goal.
+
+**What it adds to the core.** All are general, and none needs a host-side
+module:
+1. **Multi-region images** (F746): the stub and table in the region mapped
+   at reset, rows in others brought up by components first.
+2. **Sources** (13.11, already proposed): non-mapped storage such as SPI
+   flash or an SD card.
+3. **A CPU match check [built 2026-12-20]:** a library is built for one core
+   (M3, M4F, M7). The packer compares the library's CPU (13.8) with the app
+   ELF's ARM build attributes and refuses a library newer than the app, or
+   one that uses FP with an app that does not. Small.
+4. **The clock raise** (already on the list): without it the stub decodes
+   at the reset clock, 8 to 16 MHz on these parts. A board's PLL values are
+   fixed, so they are profile parameters, not code.
+
+**Conclusions [decided 2026-12-20].**
+- The scope is Cortex-M, ARMv7-M and later (section 1).
+- Platforms stay in TOML and libraries; the module slot stays reserved and
+  empty (13.5).
+- Another architecture is a sibling project, not a plug-in. It would reuse
+  this design and the CPU-independent half of the host tool nearly as is:
+  the row format, the compressors and row planning, the config and profile
+  schemas, and the report and provenance record. New would be everything
+  the architecture touches: the stub, its linker, the ELF facts, the
+  hand-off, the output format and the boot model. If that project becomes
+  real, the clean step is to split that half of `daisypack.py` into a
+  shared module; until then, nothing is planned for it. RISC-V (ESP32-C3,
+  C6; CH32V) would be a better second architecture than Xtensa.

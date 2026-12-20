@@ -22,8 +22,43 @@ def record(**kv):
     return "".join(f"{k}={v}\n" for k, v in kv.items())
 
 
+SHT_ARM_ATTRIBUTES = 0x70000003
+
+
+def _uleb(v):
+    out = bytearray()
+    while True:
+        b = v & 0x7F
+        v >>= 7
+        out.append(b | (0x80 if v else 0))
+        if not v:
+            return bytes(out)
+
+
+def arm_attrs(arch=13, profile=0x4D, fp=0, cpu_name="7E-M"):
+    """The bytes of an .ARM.attributes section: the "aeabi" vendor subsection
+    with one file-scope attributes block. Tag_CPU_arch is `arch` (10 v7-M, 13
+    v7E-M), Tag_CPU_arch_profile `profile` (None: left out), Tag_FP_arch `fp`
+    (0: left out). A Tag_compatibility (32) and a Tag_conformance (67) follow,
+    so the reader's string and ULEB cases are exercised."""
+    body = bytearray()
+    body += _uleb(5) + cpu_name.encode() + b"\0"
+    body += _uleb(6) + _uleb(arch)
+    if profile is not None:
+        body += _uleb(7) + _uleb(profile)
+    body += _uleb(9) + _uleb(2)
+    if fp:
+        body += _uleb(10) + _uleb(fp)
+    body += _uleb(32) + _uleb(1) + b"gnu\0"
+    body += _uleb(67) + b"2.09\0"
+    sub = bytes([1]) + struct.pack("<I", 5 + len(body)) + bytes(body)
+    vendor = b"aeabi\0"
+    return b"A" + struct.pack("<I", 4 + len(vendor) + len(sub)) + vendor + sub
+
+
 def component(name, version=1, stack=0, work=0, funcs=(), hooks=(), decoders=(),
-              params=(), extra="", records=None, writable=0, main=True):
+              params=(), extra="", records=None, writable=0, main=True,
+              attrs=None):
     """A component object's bytes.
 
     funcs:    (symbol, callees, global) -- callees: symbols to `bl`
@@ -33,6 +68,7 @@ def component(name, version=1, stack=0, work=0, funcs=(), hooks=(), decoders=(),
     extra:    more key=value lines for the main record
     records:  replace the generated records entirely (list of strings)
     writable: add a .data section of this many bytes
+    attrs:    kwargs of arm_attrs() to add an .ARM.attributes section
     """
     if records is None:
         recs = []
@@ -79,6 +115,8 @@ def component(name, version=1, stack=0, work=0, funcs=(), hooks=(), decoders=(),
     blob = b"".join(r.encode() + b"\0" for r in recs)
     if blob:
         add(".daisypack.comp", SHT_PROGBITS, SHF_ALLOC, blob, 1)
+    if attrs is not None:
+        add(".ARM.attributes", SHT_ARM_ATTRIBUTES, 0, arm_attrs(**attrs), 1)
 
     # symbols: section symbols, local definitions, then globals (defined and
     # undefined)
@@ -177,7 +215,7 @@ def archive(members, symtab=True):
     return bytes(out)
 
 
-def head_obj():
+def head_obj(attrs=None):
     """A minimal head: daisypack_entry, `b.n` over 'DPAK' and the header
     word (an R_ARM_ABS32 against daisypack_end), `bl daisypack_core`, and a
     literal against the scratch symbol daisypack_stack_top."""
@@ -189,10 +227,10 @@ def head_obj():
             (20, R_ARM_ABS32, "daisypack_stack_top")]
     return _raw_obj("head", ".daisypack.head", bytes(code), rels,
                     "name=head\nversion=1\nstack=0\nwork=0\nleaves=x\ndesc=head\n",
-                    "daisypack_entry")
+                    "daisypack_entry", attrs)
 
 
-def _raw_obj(comp, secname, code, rels, rec, fsym):
+def _raw_obj(comp, secname, code, rels, rec, fsym, attrs=None):
     strtab = bytearray(b"\0")
 
     def sname(s):
@@ -216,6 +254,9 @@ def _raw_obj(comp, secname, code, rels, rec, fsym):
             (".daisypack.comp", SHT_PROGBITS, SHF_ALLOC, blob, 1, 0, 0, 0),
             (".symtab", SHT_SYMTAB, 0, symdata, 4, 5, nlocal, 16),
             (".strtab", SHT_STRTAB, 0, bytes(strtab), 1, 0, 0, 0)]
+    if attrs is not None:
+        secs.append((".ARM.attributes", SHT_ARM_ATTRIBUTES, 0,
+                     arm_attrs(**attrs), 1, 0, 0, 0))
     shstr = bytearray(b"\0")
     offs = []
     for s in secs:
@@ -241,20 +282,23 @@ def _raw_obj(comp, secname, code, rels, rec, fsym):
     return bytes(out)
 
 
-def core(callees=("daisypack_fail", "dp_run_entry", "dp_decode")):
-    return component("core", stack=16,
+def core(callees=("daisypack_fail", "dp_run_entry", "dp_decode"), attrs=None):
+    return component("core", stack=16, attrs=attrs,
                      funcs=[("daisypack_core", list(callees), True)])
 
 
-def basic_library(*extra):
+def basic_library(*extra, attrs=None):
     """head, core, a failure component and a decoder, plus `extra`
-    [(member name, bytes)]."""
-    members = [("head.o", head_obj()), ("core.o", core()),
+    [(member name, bytes)]. `attrs` (kwargs of arm_attrs()) gives every
+    member of the basic set build attributes."""
+    members = [("head.o", head_obj(attrs)), ("core.o", core(attrs=attrs)),
                ("fail.o", component("fail", extra="provides=daisypack_fail\n",
-                                    funcs=[("daisypack_fail", [], True)])),
+                                    funcs=[("daisypack_fail", [], True)],
+                                    attrs=attrs)),
                ("dispatch.o", component("dispatch", extra="role=dispatch\n",
                                         funcs=[("dp_run_entry", [], True),
-                                               ("dp_decode", [], True)])),
+                                               ("dp_decode", [], True)],
+                                        attrs=attrs)),
                ("dec_one.o", component("dec_one", funcs=[("dec1", [], False)],
-                                       decoders=[(1, "dec1")]))]
+                                       decoders=[(1, "dec1")], attrs=attrs))]
     return members + list(extra)

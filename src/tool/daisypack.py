@@ -14,8 +14,11 @@ Commands:
   unpack         rebuild the input ELF from a packed image, exactly when the
                  image carries its .daisypack.src provenance record (a repack
                  then gives the same image), else best effort.
-  info           describe a stub, or check a packed image.
-  check-library  statically check a stub component library.
+  info           describe a stub, a bundle, or check a packed image.
+  check-library  statically check a stub component library (an .a, a bundle
+                 directory or a bundle zip).
+  bundle         make a platform bundle (a zip of objects, profiles and a
+                 manifest) from a component library and its profiles.
 
 Stdlib only. See docs/self-loading-image.md for the design (sections 3-5
 for the format and layout, 13 for stub components and the linker, 13.7a
@@ -23,11 +26,13 @@ for provenance and unpack) and docs/user-guide.md for use.
 """
 
 import argparse
+import io
 import os
 import re
 import struct
 import sys
 import tomllib
+import zipfile
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -84,6 +89,12 @@ SHF_WRITE = 1
 SHF_ALLOC = 2
 SHF_TLS = 0x400
 PT_LOAD = 1
+SHT_ARM_ATTRIBUTES = 0x70000003
+
+# The interface this tool offers to platform bundles (design 13.8): a
+# bundle's manifest names the one it needs, and a newer one is refused.
+TOOL_INTERFACE = 1
+BUNDLE_FORMAT = 1
 
 # ARM relocation types (AAELF32). ABS32 is the only one the packer rewrites.
 R_ARM_NONE, R_ARM_ABS32, R_ARM_V4BX = 0, 2, 40
@@ -518,6 +529,178 @@ def nobits_sections(elf):
 
 
 # ---------------------------------------------------------------------------
+# ARM build attributes (ARM ABI addenda, "Build attributes"): which core an
+# object or an app was built for. The packer compares a stub library's with
+# the app's (design 13.13); only three attributes are read.
+
+TAG_CPU_ARCH, TAG_CPU_ARCH_PROFILE, TAG_FP_ARCH = 6, 7, 10
+PROFILE_M = 0x4D
+# Tag_CPU_arch values in scope (ARMv7-M and later), and how new each is: a
+# library built for a higher rank does not run on a lower one.
+ARCH_NAMES = {10: "v7-M", 13: "v7E-M", 17: "v8-M.mainline"}
+ARCH_RANK = {10: 1, 13: 2, 17: 3}
+ARCH_OUT_OF_SCOPE = {11: "v6-M", 12: "v6S-M", 16: "v8-M.baseline"}
+
+
+def _uleb(b, pos, end, where):
+    v = shift = 0
+    while True:
+        if pos >= end:
+            raise DaisypackError(f"{where}: truncated attribute")
+        c = b[pos]
+        pos += 1
+        v |= (c & 0x7F) << shift
+        shift += 7
+        if not c & 0x80:
+            return v, pos
+
+
+def _ntbs(b, pos, end, where):
+    z = b.find(b"\0", pos, end)
+    if z < 0:
+        raise DaisypackError(f"{where}: unterminated attribute string")
+    return b[pos:z].decode("utf-8", "replace"), z + 1
+
+
+def arm_attributes(elf):
+    """{tag: value} of the file-scope attributes of the "aeabi" vendor
+    section in .ARM.attributes (value: an int, or a str for the NTBS tags),
+    or None if the file has no such section."""
+    sec = next((s for s in elf.sections if s.type == SHT_ARM_ATTRIBUTES), None)
+    if sec is None:
+        return None
+    b = bytes(elf.section_bytes(sec))
+    where = f"{elf.path}: .ARM.attributes"
+    if not b or b[0] != 0x41:        # format version 'A'
+        raise DaisypackError(f"{where}: unknown format version")
+    out = {}
+    pos = 1
+    while pos < len(b):
+        if pos + 5 > len(b):
+            raise DaisypackError(f"{where}: truncated")
+        n = struct.unpack_from("<I", b, pos)[0]
+        end = pos + n
+        if n < 5 or end > len(b):
+            raise DaisypackError(f"{where}: bad subsection length")
+        z = b.find(b"\0", pos + 4, end)
+        if z < 0:
+            raise DaisypackError(f"{where}: unterminated vendor name")
+        vendor = b[pos + 4:z]
+        p = z + 1
+        while vendor == b"aeabi" and p < end:
+            if p + 5 > end:
+                raise DaisypackError(f"{where}: truncated")
+            kind = b[p]
+            m = struct.unpack_from("<I", b, p + 1)[0]
+            sub_end = p + m
+            if m < 5 or sub_end > end:
+                raise DaisypackError(f"{where}: bad attributes length")
+            if kind == 1:           # Tag_File; Section and Symbol are skipped
+                q = p + 5
+                while q < sub_end:
+                    tag, q = _uleb(b, q, sub_end, where)
+                    if tag == 32:       # Tag_compatibility: ULEB, then NTBS
+                        val, q = _uleb(b, q, sub_end, where)
+                        _s, q = _ntbs(b, q, sub_end, where)
+                    elif tag in (4, 5) or (tag > 32 and tag & 1):
+                        val, q = _ntbs(b, q, sub_end, where)
+                    else:
+                        val, q = _uleb(b, q, sub_end, where)
+                    out[tag] = val
+            p = sub_end
+        pos = end
+    return out
+
+
+@dataclass(frozen=True)
+class Cpu:
+    arch: int        # Tag_CPU_arch
+    fp: bool         # any floating point (Tag_FP_arch nonzero)
+
+    @property
+    def arch_name(self):
+        return ARCH_NAMES.get(self.arch, f"arch {self.arch}")
+
+    @property
+    def text(self):
+        """The manifest and record spelling: "v7E-M", or "v7E-M+fp"."""
+        return self.arch_name + ("+fp" if self.fp else "")
+
+    @property
+    def shown(self):
+        return self.arch_name + (" FP" if self.fp else "")
+
+
+def _object_cpu(elf, who):
+    """(Cpu or None, [problem]) of one object or app: None if it carries no
+    CPU attributes."""
+    attrs = arm_attributes(elf)
+    if attrs is None or TAG_CPU_ARCH not in attrs:
+        return None, []
+    probs = []
+    arch = attrs[TAG_CPU_ARCH]
+    prof = attrs.get(TAG_CPU_ARCH_PROFILE, 0)
+    if prof not in (0, PROFILE_M):
+        probs.append(f"{who}: built for profile {chr(prof) if 32 < prof < 127 else prof}, "
+                     f"not Cortex-M (M)")
+    if arch not in ARCH_RANK:
+        what = ARCH_OUT_OF_SCOPE.get(arch)
+        probs.append(f"{who}: built for ARM architecture "
+                     f"{what or f'(Tag_CPU_arch {arch})'}, which is out of scope "
+                     f"(the tool supports ARMv7-M and later: v7-M, v7E-M)")
+    return Cpu(arch, bool(attrs.get(TAG_FP_ARCH, 0))), probs
+
+
+def library_cpu(items):
+    """(Cpu or None, [problem]) of a library: the newest architecture among its
+    objects, and FP if any uses it. `items` is [(member name, Elf)]."""
+    best, fp, probs, any_attr = None, False, [], False
+    for member, elf in items:
+        try:
+            c, p = _object_cpu(elf, member)
+        except DaisypackError as e:
+            probs.append(f"{member}: {e}")
+            continue
+        probs += p
+        if c is None:
+            continue
+        any_attr = True
+        fp = fp or c.fp
+        if c.arch in ARCH_RANK and (best is None or
+                                    ARCH_RANK[c.arch] > ARCH_RANK[best]):
+            best = c.arch
+    if not any_attr or best is None:
+        return None, probs
+    return Cpu(best, fp), probs
+
+
+def cpu_check(lib, app):
+    """Compare a library's CPU with the app ELF's. Returns the report line
+    (a successful check, or why none was made); raises when the library would
+    not run on the app's core."""
+    lc = lib.cpu
+    if lc is None:
+        return "cpu      not checked: library has no ARM build attributes"
+    try:
+        ac, probs = _object_cpu(app, str(app.path))
+    except DaisypackError as e:
+        raise DaisypackError(f"cpu check: {e}") from None
+    if ac is None:
+        return "cpu      not checked: app has no ARM build attributes"
+    if probs:
+        raise DaisypackError("cpu check: " + probs[0])
+    if ARCH_RANK[lc.arch] > ARCH_RANK[ac.arch]:
+        raise DaisypackError(f"cpu check: the stub library {lib.name} is built "
+                             f"for {lc.arch_name}, newer than the app's "
+                             f"{ac.arch_name}")
+    if lc.fp and not ac.fp:
+        raise DaisypackError(f"cpu check: the stub library {lib.name} uses the "
+                             f"FPU, but the app is built without floating "
+                             f"point")
+    return f"cpu      library {lc.shown}, app {ac.shown}: ok"
+
+
+# ---------------------------------------------------------------------------
 # Profile and app config
 
 @dataclass
@@ -557,6 +740,10 @@ class Profile:
                                                 # replaces it, in load_config)
     irq: str = "restore"    # [handoff] irq: the interrupt policy (an app's
                             # [stub] irq replaces it); see IRQ_POLICIES
+    origin: str = ""        # where the profile came from (a file, or a bundle
+                            # and the member), for the report
+    bundle: object = None   # the Bundle whose objects are stub_library, if
+                            # the profile named its own bundle's library
 
 
 @dataclass
@@ -616,20 +803,268 @@ def _deep_merge(base, over):
     return out
 
 
-def default_profile_dirs(extra=()):
-    """Search order: explicit dirs, $DAISYPACK_PROFILES, <tool dir>/profiles."""
-    dirs = [Path(d) for d in extra]
+# ---------------------------------------------------------------------------
+# Bundles (design 13.8): a platform's component objects, profiles and a
+# manifest, as a directory or the same layout in a zip.
+#
+#   manifest.toml
+#   objects/NAME.o        the library's members, listed in the manifest
+#   profiles/NAME.toml
+
+MANIFEST = "manifest.toml"
+_MANIFEST_KEYS = {"bundle_format", "tool_interface", "platform", "version",
+                  "library", "cpu", "objects"}
+
+
+def _bundle_entry_ok(name, where):
+    """A bundle's entry names are plain relative paths: the zip is read in
+    memory and nothing is extracted, but a name that could escape a directory
+    is refused all the same."""
+    parts = name.split("/")
+    if (name.startswith("/") or "\\" in name or ":" in name or
+            any(p in ("", ".", "..") for p in parts)):
+        raise DaisypackError(f"{where}: unsafe entry name {name!r}")
+
+
+class Bundle:
+    """A bundle read in full, on first use. `manifest` is the parsed
+    manifest.toml; `members` is [(name, bytes)] of the objects in manifest
+    order; `profiles` is {profile name: bytes}."""
+
+    def __init__(self, source):
+        self.source = Path(source)
+        self._done = False
+
+    def __str__(self):
+        return str(self.source)
+
+    def _files(self):
+        src, where = self.source, str(self.source)
+        files = {}
+        if src.is_dir():
+            try:
+                for ent in sorted(src.iterdir()):
+                    if ent.is_file():
+                        files[ent.name] = ent.read_bytes()
+                    elif ent.name in ("objects", "profiles"):
+                        for f in sorted(ent.iterdir()):
+                            if f.is_file():
+                                files[f"{ent.name}/{f.name}"] = f.read_bytes()
+                            else:
+                                files[f"{ent.name}/{f.name}/"] = b""
+                    else:
+                        files[ent.name + "/"] = b""
+            except OSError as e:
+                raise DaisypackError(f"cannot read {where}: {e.strerror or e}")
+            return files
+        try:
+            with zipfile.ZipFile(src) as z:
+                for info in z.infolist():
+                    n = info.filename
+                    if n.endswith("/"):
+                        _bundle_entry_ok(n[:-1], where)
+                        continue                # a directory entry
+                    _bundle_entry_ok(n, where)
+                    if n in files:
+                        raise DaisypackError(f"{where}: entry {n!r} twice")
+                    files[n] = z.read(info)
+        except OSError as e:
+            raise DaisypackError(f"cannot read {where}: {e.strerror or e}")
+        except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError,
+                RuntimeError) as e:
+            raise DaisypackError(f"{where}: bad zip file: {e}")
+        return files
+
+    def _load(self):
+        if self._done:
+            return
+        where = str(self.source)
+        files = self._files()
+        if MANIFEST not in files:
+            raise DaisypackError(f"{where}: not a bundle: no {MANIFEST}")
+        try:
+            m = tomllib.loads(files[MANIFEST].decode("utf-8"))
+        except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
+            raise DaisypackError(f"{where}: {MANIFEST}: {e}")
+        mw = f"{where} {MANIFEST}"
+        iface = m.get("tool_interface")
+        if _is_int(iface) and iface > TOOL_INTERFACE:
+            raise DaisypackError(
+                f"{where}: the bundle needs tool interface {iface}, but this "
+                f"tool provides interface {TOOL_INTERFACE}; use a newer "
+                f"daisypack")
+        if "module" in m:
+            raise DaisypackError(f"platform modules are not supported by this "
+                                 f"tool (manifest names module {m['module']!r})")
+        _check_keys(m, _MANIFEST_KEYS, mw)
+        for k in sorted(_MANIFEST_KEYS - set(m)):
+            raise DaisypackError(f"{mw}: missing '{k}'")
+        if m["bundle_format"] != BUNDLE_FORMAT or not _is_int(m["bundle_format"]):
+            raise DaisypackError(f"{mw}: bundle_format {m['bundle_format']!r} "
+                                 f"is not supported (this tool reads "
+                                 f"{BUNDLE_FORMAT})")
+        if not _is_int(iface) or iface < 1:
+            raise DaisypackError(f"{mw}: tool_interface must be an integer >= 1")
+        for k in ("platform", "version", "library", "cpu"):
+            if not isinstance(m[k], str) or not m[k]:
+                raise DaisypackError(f"{mw}: {k} must be a non-empty string")
+        if "/" in m["library"] or "\\" in m["library"]:
+            raise DaisypackError(f"{mw}: library must be a file name")
+        objs = m["objects"]
+        if not isinstance(objs, list) or not all(isinstance(o, str) for o in objs):
+            raise DaisypackError(f"{mw}: objects must be a list of names")
+        listed = set()
+        for o in objs:
+            if (not o.startswith("objects/") or "/" in o[8:] or len(o) <= 8 or
+                    not o.endswith(".o")):
+                raise DaisypackError(f"{mw}: bad object name {o!r} (want "
+                                     f"objects/NAME.o)")
+            if o in listed:
+                raise DaisypackError(f"{mw}: object {o!r} is listed twice")
+            listed.add(o)
+            if o not in files:
+                raise DaisypackError(f"{where}: {MANIFEST} lists {o}, which is "
+                                     f"not in the bundle")
+        profiles = {}
+        for n in files:
+            if n == MANIFEST:
+                continue
+            if n.startswith("objects/") and "/" not in n[8:] and n.endswith(".o"):
+                if n not in listed:
+                    raise DaisypackError(f"{where}: {n} is in the bundle but "
+                                         f"{MANIFEST} does not list it")
+            elif (n.startswith("profiles/") and "/" not in n[9:] and
+                    n.endswith(".toml") and len(n) > 14):
+                profiles[n[9:-5]] = files[n]
+            else:
+                raise DaisypackError(f"{where}: unexpected entry {n!r} (a bundle "
+                                     f"holds {MANIFEST}, objects/*.o and "
+                                     f"profiles/*.toml)")
+        self._manifest = m
+        self._members = [(o[8:], files[o]) for o in objs]
+        self._profiles = profiles
+        self._done = True
+
+    @property
+    def manifest(self):
+        self._load()
+        return self._manifest
+
+    @property
+    def members(self):
+        self._load()
+        return self._members
+
+    @property
+    def profiles(self):
+        self._load()
+        return self._profiles
+
+
+def _is_bundle_path(p):
+    p = Path(p)
+    if p.is_dir():
+        return True
+    try:
+        with open(p, "rb") as f:
+            return f.read(2) == b"PK"
+    except OSError:
+        return False
+
+
+def _bundles_in(d):
+    """The bundles in a directory: each *.zip, and each sub-directory that
+    holds a manifest."""
+    d = Path(d)
+    if not d.is_dir():
+        return []
+    out = []
+    for e in sorted(d.iterdir()):
+        if (e.is_file() and e.suffix.lower() == ".zip") or \
+                (e.is_dir() and (e / MANIFEST).is_file()):
+            out.append(Bundle(e))
+    return out
+
+
+def default_profile_dirs(extra=(), bundles=()):
+    """Where a profile is looked for, in order: --profile-dir directories,
+    --bundle bundles, $DAISYPACK_PROFILES directories, $DAISYPACK_BUNDLES
+    bundles (or directories of them), <tool dir>/profiles, and the bundles in
+    <tool dir>/bundles. A list of directories (Path) and Bundles."""
+    locs = [Path(d) for d in extra]
+    for b in bundles:
+        if not _is_bundle_path(b):
+            raise DaisypackError(f"--bundle {b}: not found (want a bundle zip "
+                                 f"or directory)")
+        locs.append(Bundle(b))
     env = os.environ.get("DAISYPACK_PROFILES", "")
-    dirs += [Path(d) for d in env.split(os.pathsep) if d]
-    dirs.append(Path(__file__).resolve().parent / "profiles")
-    return dirs
+    locs += [Path(d) for d in env.split(os.pathsep) if d]
+    for d in os.environ.get("DAISYPACK_BUNDLES", "").split(os.pathsep):
+        if not d:
+            continue
+        if Path(d).is_dir() and not (Path(d) / MANIFEST).is_file():
+            locs += _bundles_in(d)      # a directory of bundles
+        elif Path(d).exists():
+            locs.append(Bundle(d))
+    here = Path(__file__).resolve().parent
+    locs.append(here / "profiles")
+    locs += _bundles_in(here / "bundles")
+    return locs
+
+
+class _FileProfile:
+    """A profile TOML in a directory."""
+
+    def __init__(self, path):
+        self.path = Path(path).resolve()
+        self.stem = self.path.stem
+        self.key = self.path
+        self.label = str(self.path)
+        self.home = self.path.parent       # `extends` looks here first
+        self.bundle = None
+
+    def read(self):
+        return _read_toml(self.path)
+
+    def sibling(self, rel):
+        return str((self.path.parent / rel).resolve())
+
+
+class _BundleProfile:
+    """A profile TOML in a bundle."""
+
+    def __init__(self, bundle, stem):
+        self.bundle, self.stem = bundle, stem
+        self.path = bundle.source / "profiles" / f"{stem}.toml"
+        self.key = (str(bundle.source.resolve()), stem)
+        self.label = f"{bundle.source} (profiles/{stem}.toml)"
+        self.home = bundle
+
+    def read(self):
+        try:
+            return tomllib.loads(self.bundle.profiles[self.stem].decode("utf-8"))
+        except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
+            raise DaisypackError(f"{self.label}: TOML syntax error: {e}")
+
+
+@dataclass(frozen=True)
+class BundleLibrary:
+    """A profile's stub_library in a bundle: the bundle's own objects."""
+    bundle: Bundle
+    name: str
 
 
 def _find_profile(name, dirs):
+    """The first profile called `name` in `dirs` (directories and bundles):
+    a _FileProfile or a _BundleProfile."""
     for d in dirs:
+        if isinstance(d, Bundle):
+            if name in d.profiles:
+                return _BundleProfile(d, name)
+            continue
         p = Path(d) / (name + ".toml")
         if p.is_file():
-            return p
+            return _FileProfile(p)
     searched = ", ".join(str(d) for d in dirs) or "(none)"
     raise DaisypackError(f"profile '{name}' not found; searched: {searched}")
 
@@ -693,13 +1128,16 @@ _MEMORY_KEYS = {"kind", "start", "size", "limit", "available", "why",
                 "requires"}
 
 
-def _load_profile_dict(path, dirs, stack):
-    path = Path(path).resolve()
-    if path in stack:
-        chain = " -> ".join(p.stem for p in stack + [path])
+def _load_profile_dict(src, dirs, stack):
+    """A profile's table, with `extends` merged in. `src` is a _FileProfile
+    or _BundleProfile; relative paths in a file profile are made absolute. A
+    bundle profile's stub_library becomes a BundleLibrary (its own bundle's
+    objects), and it may not name a prebuilt stub."""
+    if src.key in [s.key for s in stack]:
+        chain = " -> ".join(p.stem for p in stack + [src])
         raise DaisypackError(f"profile extends cycle: {chain}")
-    d = _read_toml(path)
-    where = str(path)
+    d = src.read()
+    where = src.label
     _check_keys(d, _PROFILE_KEYS, where)
     for tbl, keys in (("region", {"start", "limit"}),
                       ("host", {"sp_reject", "entry_accept"}),
@@ -713,7 +1151,11 @@ def _load_profile_dict(path, dirs, stack):
     # `stub` is a prebuilt stub ELF (a string), or a table ([stub.params])
     # for a stub linked from `stub_library`
     if isinstance(d.get("stub"), str):
-        d["stub"] = str((path.parent / d["stub"]).resolve())
+        if src.bundle is not None:
+            raise DaisypackError(f"{where}: a profile in a bundle may not name "
+                                 f"a prebuilt stub ('stub'); the bundle's "
+                                 f"library is linked at pack time")
+        d["stub"] = src.sibling(d["stub"])
     elif "stub" in d:
         _check_keys(d["stub"], _STUB_TABLE_KEYS, f"{where} [stub]")
         d["stub_params"] = _stub_params(d["stub"].get("params", {}),
@@ -722,7 +1164,15 @@ def _load_profile_dict(path, dirs, stack):
     if "stub_library" in d:
         if not isinstance(d["stub_library"], str):
             raise DaisypackError(f"{where}: stub_library must be a path")
-        d["stub_library"] = str((path.parent / d["stub_library"]).resolve())
+        if src.bundle is not None:
+            want = src.bundle.manifest["library"]
+            if Path(d["stub_library"]).name != want:
+                raise DaisypackError(
+                    f"{where}: stub_library {d['stub_library']!r} is not the "
+                    f"library this bundle replaces ({want!r})")
+            d["stub_library"] = BundleLibrary(src.bundle, want)
+        else:
+            d["stub_library"] = src.sibling(d["stub_library"])
     if "components" in d:
         _name_list(d["components"], f"{where} components")
     if "handoff" in d:
@@ -738,8 +1188,8 @@ def _load_profile_dict(path, dirs, stack):
     parent_name = d.pop("extends", None)
     if parent_name is None:
         return d
-    parent_path = _find_profile(parent_name, [path.parent] + list(dirs))
-    parent = _load_profile_dict(parent_path, dirs, stack + [path])
+    parent_src = _find_profile(parent_name, [src.home] + list(dirs))
+    parent = _load_profile_dict(parent_src, dirs, stack + [src])
     # a child's prebuilt stub replaces an inherited library, and vice versa
     # (`components` and [stub.params] stay: they describe the composition,
     # which --stub-library links when the profile names a prebuilt stub)
@@ -762,7 +1212,7 @@ def _ranges(v, where):
     return out
 
 
-def _build_profile(d, name, path):
+def _build_profile(d, name, path, origin=""):
     where = f"profile {name}"
     if "stub" not in d and "stub_library" not in d:
         raise DaisypackError(f"{where}: missing 'stub' (or 'stub_library')")
@@ -801,6 +1251,9 @@ def _build_profile(d, name, path):
             raise DaisypackError(f"{where} [scratch]: place must be \"top\" "
                                  f"(the only placement so far)")
     lib = d.get("stub_library")
+    bundle = None
+    if isinstance(lib, BundleLibrary):
+        bundle, lib = lib.bundle, lib.name
     return Profile(name, path, d.get("description", ""),
                    Path(d["stub"]) if "stub" in d else None,
                    d.get("vectors"), memory, r["start"], r["limit"],
@@ -810,7 +1263,8 @@ def _build_profile(d, name, path):
                    list(d.get("components", [])), dict(d.get("stub_params", {})),
                    list(d.get("handoff", {}).get("launcher_leaves", [])),
                    list(d.get("handoff", {}).get("needs", [])),
-                   d.get("handoff", {}).get("irq", "restore"))
+                   d.get("handoff", {}).get("irq", "restore"),
+                   origin, bundle)
 
 
 _APP_KEYS = {"profile", "defaults", "sections", "app", "reserve", "region",
@@ -828,7 +1282,7 @@ def _check_bool(v, where):
         raise DaisypackError(f"{where}: expected true or false")
 
 
-def load_config(app_toml, profile_dirs=()):
+def load_config(app_toml, profile_dirs=(), bundles=()):
     app_toml = Path(app_toml)
     d = _read_toml(app_toml)
     where = str(app_toml)
@@ -836,15 +1290,17 @@ def load_config(app_toml, profile_dirs=()):
     if "profile" not in d:
         raise DaisypackError(f"{where}: missing 'profile'")
 
-    dirs = default_profile_dirs(profile_dirs)
+    dirs = default_profile_dirs(profile_dirs, bundles)
     pname = d["profile"]
     if pname.endswith(".toml"):
         ppath = (app_toml.parent / pname).resolve()
         if not ppath.is_file():
             raise DaisypackError(f"profile file {ppath} not found")
+        psrc = _FileProfile(ppath)
     else:
-        ppath = _find_profile(pname, dirs)
-    prof = _build_profile(_load_profile_dict(ppath, dirs, []), ppath.stem, ppath)
+        psrc = _find_profile(pname, dirs)
+    prof = _build_profile(_load_profile_dict(psrc, dirs, []), psrc.stem,
+                          psrc.path, psrc.label)
 
     _check_keys(d.get("defaults", {}), {"method", "verify"}, f"{where} [defaults]")
     defaults = d.get("defaults", {})
@@ -958,6 +1414,7 @@ class StubInfo:
     align: int = 8       # placement alignment the stub needs
     linked: object = None  # LinkedStub, if linked from a library (not read)
     symbols: dict = field(default_factory=dict)  # linked: name -> offset
+    cpu_note: str = ""   # the report's cpu line (design 13.13), if checked
 
 
 def _reloc_name(t):
@@ -1476,22 +1933,85 @@ class Library:
     comps: dict       # component name -> Component, in archive order
     definers: dict    # global symbol -> [component names]
     problems: list    # (where, text): members that could not be read
-    crc: int          # CRC-32 of the archive file
+    crc: int          # CRC-32 over the members (members_crc), the same for
+                      # an .a, a bundle directory and a bundle zip
+    name: str = ""    # the library's file name ("daisy-seed.a"); for a bundle,
+                      # the manifest's `library`
+    form: str = "ar"  # "ar", "dir" or "zip"
+    source: Path = None   # what was read (path is where the library "is":
+                          # for a bundle, the manifest's name beside it)
+    bundle: object = None
+    cpu: object = None    # Cpu of the objects, or None: no build attributes
+    members: list = field(default_factory=list)   # [(name, bytes)], in order
+
+
+def members_crc(members):
+    """CRC-32 over the members sorted by name, each as its name (UTF-8), a
+    NUL, its length (4 bytes, little-endian) and its bytes. The same library
+    gets the same value whatever form it came in (design 13.8)."""
+    crc = 0
+    for name, data in sorted(members, key=lambda m: m[0].encode("utf-8")):
+        crc = zlib.crc32(name.encode("utf-8") + b"\0" +
+                         struct.pack("<I", len(data)), crc)
+        crc = zlib.crc32(data, crc)
+    return crc
+
+
+def _read_library_file(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError as e:
+        raise DaisypackError(f"cannot read stub library {path}: {e.strerror or e}")
 
 
 def load_library(path):
+    """A component library from an ar archive (.a), a bundle directory or a
+    bundle zip. All three give the same members (name, bytes), and from them
+    the same components."""
     path = Path(path)
-    try:
-        raw = path.read_bytes()
-    except OSError as e:
-        raise DaisypackError(f"cannot read stub library {path}: {e.strerror or e}")
+    bundle = None
+    if path.is_dir():
+        bundle = Bundle(path)
+        form = "dir"
+    else:
+        raw = _read_library_file(path)
+        if raw.startswith(b"!<arch>\n"):
+            form = "ar"
+        elif raw[:2] == b"PK":
+            bundle, form = Bundle(path), "zip"
+        else:
+            raise DaisypackError(f"{path}: not a component library (want an "
+                                 f"ar archive, a bundle directory or a bundle "
+                                 f"zip)")
+    return _library(path, bundle, form,
+                    None if bundle else parse_archive(raw, str(path)))
+
+
+def load_bundle_library(bundle):
+    """The library of a Bundle already open."""
+    return _library(bundle.source, bundle,
+                    "dir" if bundle.source.is_dir() else "zip", None)
+
+
+def _library(path, bundle, form, members):
+    where = path.name
+    name = path.name
+    if bundle is not None:
+        members = bundle.members
+        name = bundle.manifest["library"]
+        where = name
+        lpath = path.parent / name
+    else:
+        lpath = path
     comps, problems = {}, []
-    for member, data in parse_archive(raw, str(path)):
+    elfs = []
+    for member, data in members:
         if not data.startswith(b"\x7fELF"):
             problems.append((member, "not an ELF object"))
             continue
         try:
-            c = parse_component(member, data, path.name)
+            c = parse_component(member, data, where)
         except DaisypackError as e:
             problems.append((member, str(e)))
             continue
@@ -1500,11 +2020,23 @@ def load_library(path):
                                      f"{comps[c.name].member}'s"))
             continue
         comps[c.name] = c
+        elfs.append((member, c.elf))
     definers = {}
     for c in comps.values():
         for s in c.defs:
             definers.setdefault(s, []).append(c.name)
-    return Library(path, comps, definers, problems, zlib.crc32(raw))
+    cpu, cpu_probs = library_cpu(elfs)
+    problems += [(p.split(":", 1)[0], p.split(":", 1)[1].strip())
+                 for p in cpu_probs]
+    lib = Library(lpath, comps, definers, problems, members_crc(members), name,
+                  form, path, bundle, cpu, list(members))
+    if bundle is not None:
+        have = cpu.text if cpu else "none"
+        if bundle.manifest["cpu"] != have:
+            raise DaisypackError(f"{path}: manifest cpu is "
+                                 f"{bundle.manifest['cpu']!r}, but its objects "
+                                 f"are built for {have!r}")
+    return lib
 
 
 def _sym_label(c, sidx):
@@ -1638,6 +2170,8 @@ def cmd_check_library(args):
         print(f"{args.library}: error: {e}")
     nh = sum(len(c.hooks) for c in lib.comps.values())
     nd = sum(len(c.decoders) for c in lib.comps.values())
+    cpu = lib.cpu.text if lib.cpu else "none (no ARM build attributes)"
+    print(f"{args.library}: cpu {cpu}")
     print(f"{args.library}: {len(lib.comps)} components, {nh} hooks, "
           f"{nd} decoders: " + (f"{len(errs)} error{'s' if len(errs) != 1 else ''}"
                                 if errs else "OK"))
@@ -1823,7 +2357,7 @@ class _Linker:
         if c is None:
             near = ", ".join(sorted(self.comps))
             raise DaisypackError(f"stub component {name!r} ({why}) is not in "
-                                 f"{self.lib.path.name} (it has: {near})")
+                                 f"{self.lib.name} (it has: {near})")
         if name in self.removed:
             raise DaisypackError(f"stub component {name} was removed, but it is "
                                  f"{why}")
@@ -1834,7 +2368,7 @@ class _Linker:
             raise DaisypackError(
                 f"stub component {name} ({c.member}): {c.problems[0]}"
                 + (f" (and {len(c.problems) - 1} more)" if len(c.problems) > 1 else "")
-                + f"; run daisypack check-library {self.lib.path}")
+                + f"; run daisypack check-library {self.lib.source}")
         for s in c.defs:
             for o in self.sel:
                 if s in self.comps[o].defs:
@@ -1883,7 +2417,7 @@ class _Linker:
                 raise DaisypackError(f"{where}: needs {s}, but its definer "
                                      f"{', '.join(every)} was removed")
             raise DaisypackError(f"{where}: undefined symbol {s} (no component "
-                                 f"of {self.lib.path.name} defines it)")
+                                 f"of {self.lib.name} defines it)")
         if len(cands) == 1:
             self.want(cands[0], f"needed by {by} for {s}" +
                       (" (the other definers were removed)"
@@ -1942,7 +2476,7 @@ class _Linker:
         for n in self.removed:
             if n not in self.comps:
                 raise DaisypackError(f"--stub-remove {n}: no such component in "
-                                     f"{self.lib.path.name}")
+                                     f"{self.lib.name}")
         for n in self.req.components:
             if n in self.removed:
                 self.dropped.append((n, "removed"))
@@ -1959,7 +2493,7 @@ class _Linker:
             if IRQ_QUIESCE_COMP not in self.comps:
                 raise DaisypackError(
                     f"irq = quiesce needs the component {IRQ_QUIESCE_COMP}, "
-                    f"which is not in {self.lib.path.name}")
+                    f"which is not in {self.lib.name}")
             if IRQ_QUIESCE_COMP in self.removed:
                 raise DaisypackError(
                     f"irq = quiesce contradicts removing {IRQ_QUIESCE_COMP}: "
@@ -2012,7 +2546,7 @@ class _Linker:
                 hint = (f"{cands[0]} provides it: add it with --stub-add "
                         f"{cands[0]} (or `add` in the app config's [stub])")
             else:
-                hint = f"no component in {self.lib.path.name} provides it"
+                hint = f"no component in {self.lib.name} provides it"
             raise DaisypackError(
                 f"the app needs hand-off state '{t}', but the launcher does not "
                 f"leave it set and no component of this stub provides it; "
@@ -2064,7 +2598,7 @@ class _Linker:
                     continue
                 if self.req.methods is not None and m in self.req.methods:
                     raise DaisypackError(f"the rows use {mname}, but no "
-                                         f"component of {self.lib.path.name} "
+                                         f"component of {self.lib.name} "
                                          f"decodes it")
                 continue
             if len(cands) > 1:
@@ -2399,7 +2933,7 @@ class _Linker:
         # of the components, their versions, the parameters and the options;
         # the whole composition is in the output's .daisypack.stub record
         digest = zlib.crc32(f"{comp_text}|{ptext}|{opts.describe()}".encode())
-        ident = f"{(req.name or self.lib.path.stem)[:22]}:{digest:08x}"
+        ident = f"{(req.name or Path(self.lib.name).stem)[:22]}:{digest:08x}"
         bits = 0
         for m in methods:
             bits |= 1 << m
@@ -2504,8 +3038,9 @@ def state_providers(state, tags=None):
 def _stub_record(lib, link, info, size):
     """The key=value text the output ELF carries in .daisypack.stub."""
     lines = ["daisypack-stub-record=1",
-             f"library={lib.path.name}",
-             f"library_crc32=0x{lib.crc:08X}",
+             f"library={lib.name}",
+             f"library_members_crc32=0x{lib.crc:08X}",
+             f"cpu={lib.cpu.text if lib.cpu else 'none'}",
              f"id={info.id}",
              f"options={link.options.describe()}",
              f"size={size}",
@@ -3682,7 +4217,9 @@ def format_report(lay):
     out = []
     out.append(f"region     {hexa(lay.region_start)} .. {hexa(lay.region_limit)}"
                f"   (profile {prof.name})")
-    out.append(f"vector     {hexa(lay.vector_addr)} .. {hexa(lay.vector_addr + 8)}"
+    if prof.origin:
+        out.append(f"profile    {prof.name} from {prof.origin}")
+    out.append(f"vector    {hexa(lay.vector_addr)} .. {hexa(lay.vector_addr + 8)}"
                f"   {lay.vector_note}")
     for start, end, names in lay.xip_runs:
         out.append(f"app XIP    {hexa(start)} .. {hexa(end)}   {' '.join(names)}")
@@ -3698,6 +4235,8 @@ def format_report(lay):
         sdesc = (f"(not built: {st.path}; assumed {num(st.size)} B; "
                  f"methods unchecked)")
     out.append(f"stub       {hexa(lay.stub_start)} .. {hexa(lay.stub_end)}   {sdesc}")
+    if st.cpu_note:
+        out.append("  " + st.cpu_note)
     if st.linked is not None:
         out += format_link(st)
     elif prof.needs:
@@ -3807,6 +4346,7 @@ def resolve_stub(config, elf, args=None, dry_run=False):
     if stub_arg and lib_arg:
         raise DaisypackError("--stub and --stub-library are exclusive")
     lib_path = None
+    bundle = None
     if stub_arg:
         # Override the profile's stub (stub development, in-tree builds).
         # Relative to the cwd; an explicit stub must exist, even for a dry run.
@@ -3816,10 +4356,11 @@ def resolve_stub(config, elf, args=None, dry_run=False):
         config.profile.stub = stub_path
     elif lib_arg:
         lib_path = Path(lib_arg).resolve()
-        if not lib_path.is_file():
+        if not lib_path.exists():
             raise DaisypackError(f"--stub-library {lib_arg}: not found")
     elif config.profile.stub_library is not None:
         lib_path = config.profile.stub_library   # wins over a profile's `stub`
+        bundle = config.profile.bundle           # a bundle's profile: its objects
     if lib_path is None:
         for opt in ("stub_add", "stub_remove", "stub_param"):
             if getattr(args, opt, None):
@@ -3843,20 +4384,28 @@ def resolve_stub(config, elf, args=None, dry_run=False):
         for n, why in stub_needs(elf, config).items():
             st.warnings.append(f"the rows need stub component {n} ({why}); "
                                f"a prebuilt stub cannot be checked for it")
+        st.cpu_note = "cpu      not checked: prebuilt stub"
         return st
-    if not lib_path.is_file():
-        if not dry_run:
-            raise DaisypackError(f"stub library {lib_path} not found "
-                                 f"(not built?)")
-        return StubInfo(lib_path, False, PLACEHOLDER_STUB_SIZE)
-    return link_stub(load_library(lib_path), stub_request(config, elf, args),
-                     link_options(args))
+    if bundle is not None:
+        lib = load_bundle_library(bundle)
+    else:
+        if not lib_path.exists():
+            if not dry_run:
+                raise DaisypackError(f"stub library {lib_path} not found "
+                                     f"(not built?)")
+            return StubInfo(lib_path, False, PLACEHOLDER_STUB_SIZE)
+        lib = load_library(lib_path)
+    note = cpu_check(lib, elf)
+    st = link_stub(lib, stub_request(config, elf, args), link_options(args))
+    st.cpu_note = note
+    return st
 
 
 def cmd_pack(args):
     if not args.dry_run and not args.output:
         raise DaisypackError("pack: -o OUT.elf is required (or use --dry-run)")
-    config = load_config(args.config, args.profile_dir)
+    config = load_config(args.config, args.profile_dir,
+                         getattr(args, "bundle", None) or [])
     if args.stub and args.stub_library:
         raise DaisypackError("--stub and --stub-library are exclusive")
     elf = read_elf(args.input)
@@ -4134,7 +4683,32 @@ def format_packed_info(pi):
     return "\n".join(out) + "\n", not fails
 
 
+def format_bundle_info(path):
+    """The report for a bundle (a zip or a directory)."""
+    lib = load_library(path)
+    b = lib.bundle
+    m = b.manifest
+    errs = check_library(lib)
+    out = [f"bundle     {b.source} ({lib.form})",
+           f"platform   {m['platform']}",
+           f"version    {m['version']}",
+           f"format     bundle_format {m['bundle_format']}, tool_interface "
+           f"{m['tool_interface']}",
+           f"library    {m['library']}",
+           f"cpu        {m['cpu']}",
+           f"objects    {len(m['objects'])}",
+           f"members    crc32 0x{lib.crc:08X}",
+           f"profiles   {len(b.profiles)}: " + ", ".join(sorted(b.profiles)),
+           "check      " + (f"{len(errs)} error{'s' if len(errs) != 1 else ''} "
+                           f"(daisypack check-library lists them)" if errs
+                           else "library OK")]
+    return "\n".join(out) + "\n"
+
+
 def cmd_info(args):
+    if _is_bundle_path(args.file):
+        sys.stdout.write(format_bundle_info(args.file))
+        return 0
     try:
         elf = read_elf(args.file)
     except DaisypackError as e:
@@ -4622,6 +5196,110 @@ def unpack_image(elf):
                                   "and rows"] + lines, warns)
 
 
+# ---------------------------------------------------------------------------
+# bundle (design 13.8)
+
+def _toml_str(s):
+    if any(ord(c) < 32 or ord(c) == 127 for c in s):
+        raise DaisypackError(f"{s!r}: control characters are not allowed")
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def manifest_text(platform, version, library, cpu, objects):
+    lines = ["# daisypack platform bundle (made by `daisypack bundle`)",
+             f"bundle_format = {BUNDLE_FORMAT}",
+             f"tool_interface = {TOOL_INTERFACE}",
+             f"platform = {_toml_str(platform)}",
+             f"version = {_toml_str(version)}",
+             f"library = {_toml_str(library)}",
+             f"cpu = {_toml_str(cpu)}",
+             "objects = ["]
+    lines += [f"  {_toml_str('objects/' + o)}," for o in objects]
+    lines.append("]")
+    return "\n".join(lines) + "\n"
+
+
+def zip_bytes(entries):
+    """A zip of [(name, bytes)] that is the same bytes every time: fixed
+    timestamps, order, permissions and creator."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, data in entries:
+            zi = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            zi.external_attr = 0o100644 << 16
+            zi.create_system = 3
+            z.writestr(zi, data, zipfile.ZIP_DEFLATED, 9)
+    return buf.getvalue()
+
+
+def cmd_bundle(args):
+    libpath = Path(args.stub_library)
+    out = Path(args.output)
+    if out.suffix.lower() != ".zip":
+        raise DaisypackError(f"bundle: -o {out}: the output must be a .zip")
+    lib = load_library(libpath)
+    if lib.form != "ar":
+        raise DaisypackError(f"bundle: --stub-library {libpath} must be the "
+                             f".a the build makes")
+    errs = check_library(lib)
+    if errs:
+        for e in errs:
+            print(f"{libpath}: error: {e}", file=sys.stderr)
+        raise DaisypackError(f"bundle: {libpath} fails check-library "
+                             f"({len(errs)} error{'s' if len(errs) != 1 else ''})"
+                             f"; nothing written")
+    names = [n for n, _d in lib.members]
+    for n in names:
+        if not n.endswith(".o") or len(n) < 3 or "/" in n or "\\" in n or \
+                ":" in n or n.startswith("."):
+            raise DaisypackError(f"bundle: object name {n!r} is not a plain "
+                                 f"NAME.o")
+    if len(set(names)) != len(names):
+        raise DaisypackError("bundle: the library has two members of one name")
+    pdir = Path(args.profile_dir)
+    if not pdir.is_dir():
+        raise DaisypackError(f"bundle: --profile-dir {pdir}: not a directory")
+    tomls = sorted(pdir.glob("*.toml"), key=lambda p: p.name)
+    if not tomls:
+        raise DaisypackError(f"bundle: no *.toml profiles in {pdir}")
+    entries = []
+    for p in tomls:
+        src = _FileProfile(p)
+        d = _load_profile_dict(src, [pdir], [])
+        if "stub" in d:
+            raise DaisypackError(f"bundle: {p.name}: names a prebuilt stub "
+                                 f"('stub'); a bundle's profiles link its "
+                                 f"library")
+        _build_profile(d, src.stem, src.path)       # the normal checks
+        want = d.get("stub_library")
+        if want is None or Path(want).name != lib.name:
+            raise DaisypackError(
+                f"bundle: {p.name}: stub_library "
+                f"{Path(want).name if want else None!r} is not the library "
+                f"being bundled ({lib.name!r})")
+        entries.append((f"profiles/{p.name}", p.read_bytes()))
+    cpu = lib.cpu.text if lib.cpu else "none"
+    if lib.cpu is None:
+        print("warning: no object carries ARM build attributes; the cpu check "
+              "will be skipped for this bundle", file=sys.stderr)
+    manifest = manifest_text(args.platform, args.version, lib.name, cpu, names)
+    files = [(MANIFEST, manifest.encode("utf-8"))]
+    files += [(f"objects/{n}", d) for n, d in lib.members]
+    files += entries
+    data = zip_bytes(files)
+    write_output(out, data)
+    back = load_library(out)        # what was written reads back the same
+    if back.crc != lib.crc or back.cpu != lib.cpu:
+        raise DaisypackError(f"bundle: {out} does not read back as the library")
+    print(f"bundle     {out}  {len(data):,} B")
+    print(f"platform   {args.platform}  version {args.version}")
+    print(f"library    {lib.name}: {len(names)} objects, cpu {cpu}, members "
+          f"crc32 0x{lib.crc:08X}")
+    print(f"profiles   {len(entries)}: " + ", ".join(p.stem for p in tomls))
+    return 0
+
+
 def cmd_unpack(args):
     elf = read_elf(args.input)
     up = unpack_image(elf)
@@ -4643,9 +5321,14 @@ def build_parser():
     p.add_argument("--map", metavar="FILE", help="also write the layout report")
     p.add_argument("--profile-dir", action="append", default=[], metavar="DIR",
                    help="extra profile search directory (repeatable)")
-    p.add_argument("--stub-library", metavar="LIB.a",
-                   help="link the stub from this component library (default: "
-                        "the profile's stub_library)")
+    p.add_argument("--bundle", action="append", default=[], metavar="PATH",
+                   help="a platform bundle (zip or directory) to find profiles "
+                        "in, and whose library a bundle profile links "
+                        "(repeatable; also $DAISYPACK_BUNDLES)")
+    p.add_argument("--stub-library", metavar="LIB",
+                   help="link the stub from this component library: an .a, a "
+                        "bundle directory or a bundle zip (default: the "
+                        "profile's stub_library)")
     p.add_argument("--stub-add", action="append", default=[], metavar="COMP",
                    help="add a component to the stub (repeatable)")
     p.add_argument("--stub-remove", action="append", default=[], metavar="COMP",
@@ -4670,7 +5353,8 @@ def build_parser():
                    help="use this stub ELF instead of the profile's "
                         "(relative to the current directory)")
     p.set_defaults(func=cmd_pack)
-    i = sub.add_parser("info", help="describe a stub or packed image")
+    i = sub.add_parser("info", help="describe a stub, a packed image or a "
+                                    "bundle")
     i.add_argument("file")
     i.set_defaults(func=cmd_info)
     u = sub.add_parser("unpack", help="rebuild the app ELF a packed image was "
@@ -4680,8 +5364,19 @@ def build_parser():
     u.set_defaults(func=cmd_unpack)
     c = sub.add_parser("check-library",
                        help="statically check a stub component library")
-    c.add_argument("library", metavar="LIB.a")
+    c.add_argument("library", metavar="LIB",
+                   help="an .a, a bundle directory or a bundle zip")
     c.set_defaults(func=cmd_check_library)
+    b = sub.add_parser("bundle", help="make a platform bundle (a zip) from a "
+                                      "component library and its profiles")
+    b.add_argument("--stub-library", required=True, metavar="LIB.a",
+                   help="the component library (an .a; it is checked first)")
+    b.add_argument("--profile-dir", required=True, metavar="DIR",
+                   help="the directory of the platform's profile TOMLs")
+    b.add_argument("--platform", required=True, metavar="NAME")
+    b.add_argument("--version", required=True, metavar="V")
+    b.add_argument("-o", "--output", required=True, metavar="OUT.zip")
+    b.set_defaults(func=cmd_bundle)
     return ap
 
 

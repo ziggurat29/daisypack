@@ -16,6 +16,8 @@ class Sec:
     nobits: int = None       # size, for a NOBITS section
     flags: int = SHF_ALLOC
     group: object = None     # sections with the same group share one PT_LOAD
+    shtype: int = SHT_PROGBITS
+    noload: bool = False     # bytes in the file, in no PT_LOAD (e.g. attributes)
 
 
 def _strtab(names):
@@ -31,7 +33,7 @@ def _strtab(names):
 def build_elf(secs, symbols=(), entry=0):
     """secs: list of Sec. symbols: list of (name, value, section_name)."""
     # File layout: ehdr, phdrs, section data, shstrtab, strtab, symtab, shdrs.
-    loadable = [s for s in secs if s.nobits is None]
+    loadable = [s for s in secs if s.nobits is None and not s.noload]
     groups = []  # list of lists of Sec, in order of first appearance
     keyed = {}
     for s in loadable:
@@ -57,6 +59,11 @@ def build_elf(secs, symbols=(), entry=0):
         phdrs.append(struct.pack("<8I", 1, start, first.vaddr, lma0,
                                  off - start, off - start, 5, 4))
     for s in secs:
+        if s.noload:
+            off = (off + 3) & ~3
+            offsets[s.name] = off
+            off += len(s.data)
+    for s in secs:
         if s.nobits is not None:
             offsets[s.name] = off
     data = bytearray()
@@ -79,7 +86,7 @@ def build_elf(secs, symbols=(), entry=0):
             shdrs += struct.pack("<10I", shoffs[s.name], SHT_NOBITS, s.flags | SHF_WRITE,
                                  s.vaddr, offsets[s.name], s.nobits, 0, 0, 4, 0)
         else:
-            shdrs += struct.pack("<10I", shoffs[s.name], SHT_PROGBITS, s.flags,
+            shdrs += struct.pack("<10I", shoffs[s.name], s.shtype, s.flags,
                                  s.vaddr, offsets[s.name], len(s.data), 0, 0, 4, 0)
     shstrndx = len(secs) + 1
     shdrs += struct.pack("<10I", shoffs[".shstrtab"], SHT_STRTAB, 0, 0, off_shstr,
@@ -95,6 +102,10 @@ def build_elf(secs, symbols=(), entry=0):
     data += ehdr + b"".join(phdrs)
     for g in groups:
         for s in g:
+            data += b"\0" * (offsets[s.name] - len(data))
+            data += s.data
+    for s in secs:
+        if s.noload:
             data += b"\0" * (offsets[s.name] - len(data))
             data += s.data
     data += b"\0" * (off_shstr - len(data)) + shstr + strtab

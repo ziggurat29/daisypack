@@ -16,9 +16,10 @@ to use the tool.
 ## 2. What you get
 
 - `daisypack.py`: one file, Python 3.11+, standard library only.
-- `profiles/`: one TOML file per supported board and host (bootloader or
-  none), and one stub component library per platform (`daisy-seed.a`). The
-  stub is linked from that library when you pack, for each image.
+- A platform bundle per board (section 5a): the profiles (one TOML per
+  supported board and host, bootloader or none) and one stub component
+  library (`daisy-seed.a`, as loose objects). The stub is linked from that
+  library when you pack, for each image.
 
 ## 3. Deciding what runs from RAM: your linker script
 
@@ -53,15 +54,15 @@ to use the tool.
   only what the profile and the image need, and the decoders only for the
   methods the rows use. In this repository the library is built to
   `build/stubs/daisy-seed/daisy-seed.a` (see the stub README), so pass
-  `--stub-library` there; in a bundle it sits beside the profile and nothing
-  needs passing. The report lists every component, its version and size, and
+  `--stub-library` there; with a bundle (section 5a) the profile finds its
+  library in the bundle and nothing needs passing. The report lists every component, its version and size, and
   why it is in (named by the profile, added, required, needed for a symbol,
   the default of an alternatives group, or the decoder of a method the rows
   use), the hook order of each phase, and the parameters. The output ELF
   carries the same in a non-loaded section, `.daisypack.stub`, which `info`
   prints.
-- `--stub-library LIB.a`: link the stub from this library instead of the
-  profile's `stub_library`.
+- `--stub-library LIB`: link the stub from this library (an `.a`, a bundle
+  zip or a bundle directory) instead of the profile's `stub_library`.
   - `--stub-add COMP`, `--stub-remove COMP`: change the profile's list (also
     `[stub] add = [...]`, `remove = [...]` in the app config).
   - Hand-off state: the profile's `[handoff]` table has `launcher_leaves` and
@@ -142,9 +143,61 @@ to use the tool.
   stub was linked from a library, the stub's record). For a packed image it
   also says whether `unpack` is exact (provenance present) or best effort
   only.
-- `daisypack check-library LIB.a`: check a component library for clashes
-  (for stub authors; see `src/stubs/common/README.md`).
+- `daisypack check-library LIB`: check a component library for clashes (for
+  stub authors; see `src/stubs/common/README.md`). `LIB` is an `.a`, a bundle
+  directory or a bundle zip.
 - Wiring it into a make build.
+
+## 5a. Bundles
+
+A bundle is one zip for one platform. It holds the stub component objects
+(`objects/*.o`), the platform's profiles (`profiles/*.toml`) and a
+`manifest.toml`. With a bundle you need no other file beside `daisypack.py`.
+
+**Using one.** Any of these makes the bundle's profiles available, and a
+profile from a bundle links that bundle's library:
+- `--bundle PATH` on `pack` (repeatable);
+- the environment variable `DAISYPACK_BUNDLES`, a list of bundle paths (or
+  directories of bundles) separated by `;` on Windows and `:` elsewhere;
+- put the zip in a `bundles/` directory beside `daisypack.py`.
+
+```
+daisypack pack app.elf -c app.toml -o out.elf --bundle daisy-seed-0.1.zip
+```
+
+Profiles are looked up in this order, and the first match wins:
+`--profile-dir`, `--bundle`, `$DAISYPACK_PROFILES`, `$DAISYPACK_BUNDLES`,
+`profiles/` beside the tool, `bundles/` beside the tool. The report's
+`profile` line says which file, or which bundle and member, was used. A
+profile in a bundle that `extends` another looks in its own bundle first.
+`--stub-library` (an `.a`, a bundle zip or a bundle directory) still
+overrides the profile's library.
+
+**Looking at one.** `daisypack info BUNDLE` prints the platform, version,
+the tool interface it needs, the CPU, the object count, the members CRC and
+the profiles. `daisypack check-library BUNDLE` checks the library.
+
+**Making one** (for stub authors). Build the library, then:
+
+```
+daisypack bundle --stub-library build/stubs/daisy-seed/daisy-seed.a \
+    --profile-dir src/stubs/daisy-seed/profiles \
+    --platform daisy-seed --version 0.1 -o daisy-seed-0.1.zip
+```
+
+It refuses a library that fails `check-library`, a profile that does not
+parse or names another library or a prebuilt stub, and objects that are not
+all Cortex-M. The zip is the same bytes every time you run it. The CPU is
+read from the objects, not typed.
+
+**The `cpu` line.** When the stub is linked, the report has a line such as
+`cpu      library v7E-M, app v7E-M: ok`. The packer reads the ARM build
+attributes of the library's objects and of your app. It refuses a library
+built for a newer core than the app's (`v7E-M` code on a `v7-M` app), a
+library that uses the FPU when the app is built without it, and ARMv6-M
+apps (not supported). If the app or the library has no attributes, the line
+says `not checked` and the pack goes on. With a prebuilt `--stub` the check
+is skipped. The stub record in the output holds `cpu=` too.
 
 ## 6. Flashing and debugging the output
 
