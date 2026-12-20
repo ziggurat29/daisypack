@@ -89,7 +89,12 @@ class Image:
         stub_base = base + 8
         assert stub_base % 4 == 0
         self.stub_base = stub_base
-        code = daisypack.rebase_stub(stub, stub_base, SCRATCH)
+        # the work area sits below the stack's room, as the packer lays them out;
+        # a stub whose decoders need more than the reference gap gets it moved down
+        need = (sum(stub.info.work) + stub.info.stack + 7) & ~7
+        scratch = dict(SCRATCH, daisypack_work=min(
+            WORK, (STACK_TOP - need) & ~3))
+        code = daisypack.rebase_stub(stub, stub_base, scratch)
         self.header_addr = stub_base + stub.size
         self.table_addr = self.header_addr + daisypack.HEADER_SIZE
         pos = (self.table_addr + daisypack.ROW_SIZE * len(rows) + 3) & ~3

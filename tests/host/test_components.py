@@ -36,7 +36,8 @@ def test_every_member_has_parseable_metadata():
     lib = library()
     assert not lib.problems
     assert {"head", "core", "dispatch", "crc32", "fill", "dec_stored",
-            "dec_zero", "dec_lz4", "ds_bkp", "ds_cache_handoff", "ds_fail_dfu",
+            "dec_zero", "dec_lz4", "dec_deflate", "ds_bkp", "ds_cache_handoff",
+            "ds_fail_dfu",
             "ds_fail_blink", "ds_cache_enable", "ds_ccr_now"} <= set(lib.comps)
     for name, c in lib.comps.items():
         assert not c.problems, (name, c.problems)
@@ -44,6 +45,27 @@ def test_every_member_has_parseable_metadata():
         for k in ("version", "stack", "work", "leaves", "desc"):
             assert k in c.meta, f"{name}: no {k}"
         assert int(c.meta["stack"]) % 4 == 0
+
+
+def test_dec_deflate_metadata():
+    lib = library()
+    c = lib.comps["dec_deflate"]
+    assert c.meta["work"] == "1024" and c.meta["stack"] == "168"
+    assert c.meta["alt_decoder"] == "1"
+    assert [d.method for d in c.decoders] == [3]
+    # it is the bit-at-a-time alternative; dec_deflate_tab is the default
+    assert "alt_decoder" not in lib.comps["dec_deflate_tab"].meta
+    # the other decoders have no work area
+    assert all(lib.comps[n].meta["work"] == "0"
+               for n in ("dec_stored", "dec_lz4", "dec_zero"))
+
+
+def test_dec_deflate_tab_metadata():
+    lib = library()
+    c = lib.comps["dec_deflate_tab"]
+    assert c.meta["work"] == "2176" and "alt_decoder" not in c.meta
+    assert [d.method for d in c.decoders] == [3]
+    assert int(c.meta["stack"]) >= 168 and int(c.meta["stack"]) % 4 == 0
 
 
 def test_roles():
@@ -111,6 +133,20 @@ def test_tables_of_the_no_bl_timing_stub():
                                    "caches_handoff"]
     assert t["dp_decoders"] == [(1, "decode_stored"), (2, "decode_lz4"),
                                 (4, "decode_zero")]
+
+
+@pytest.mark.parametrize("host", ["stock-bl", "no-bl"])
+def test_decoder_table_of_the_deflate_variants(host):
+    t = tables(stub_elf(f"daisy-seed-{host}-deflate"))
+    assert t["dp_decoders"] == [(1, "decode_stored"), (2, "decode_lz4"),
+                                (3, "decode_deflate"), (4, "decode_zero")]
+    # the bit-at-a-time one has the same table
+    t = tables(stub_elf(f"daisy-seed-{host}-deflate-bit"))
+    assert t["dp_decoders"] == [(1, "decode_stored"), (2, "decode_lz4"),
+                                (3, "decode_deflate"), (4, "decode_zero")]
+    # and the shipped variants are untouched
+    assert [m for m, _ in tables(stub_elf(f"daisy-seed-{host}"))["dp_decoders"]] \
+        == [1, 2, 4]
 
 
 def test_entry_tables_are_in_sort_key_order():

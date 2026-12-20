@@ -41,6 +41,8 @@ The cases, for each profile (`no-bl` first, then `stock-bl`):
 | `regions-<p>` | `regions` | the profile's stub | app passes |
 | `sdram-<p>` | `sdram` | the profile's stub plus `ds_sdram_16mx32` (linked because a row loads into SDRAM; the prebuilt variant is `-sdram`) | app passes |
 | `sdram-reinit-<p>` | `sdram-reinit` | as `sdram-<p>` | app passes; it initialised the SDRAM again and checked again |
+| `deflate-<p>` | `deflate` | the profile's stub plus `dec_deflate_tab`, the table-driven default decoder (linked because the rows use method 3; the prebuilt variant is `-deflate`) | app passes |
+| `deflate-bit-<p>` | `deflate` | as `deflate-<p>` with `dec_deflate`, the smaller bit-at-a-time decoder, in place of `dec_deflate_tab` (linked by `--stub-add dec_deflate`; the prebuilt variant is `-deflate-bit`) | app passes |
 | `simlc-ram-<p>`, `simlc-mixed-<p>` | `ram`, `mixed` | plus `ds_timing`, `ds_sim_launcher_caches` | app passes |
 | `nomaint-ram-no-bl` | `ram` | `ds_nomaint` in place of `ds_cache_handoff` and `ds_ccr_now`, plus the `simlc` components | app must NOT pass (negative control) |
 | `nomaint-mixed-no-bl` | `mixed` | as above | app passes |
@@ -72,6 +74,13 @@ The layouts are described in `tests/apps/selftest/selftest.c`:
   100 + n. This is the experiment for whether a re-initialisation keeps what
   the stub loaded.
 
+- `deflate`: code runs in place, and five rows are packed as raw deflate
+  (method 3), which makes the packer link `dec_deflate_tab` into the stub. In
+  AXI SRAM: a 20000-byte row with matches, a row at an odd address with an odd
+  size (3001 bytes), a 4096-byte random row (zlib writes it as stored blocks,
+  as level 0 would), and a 50000-byte row, larger than the 32 KiB window. One
+  more row, 5000 bytes, is in D2 SRAM1. Checks 25 to 29.
+
 The runner never poisons SDRAM rows: the FMC is off before the reset (so the
 debugger cannot reach the SDRAM), and unrefreshed SDRAM can keep its data for
 seconds anyway. So the sdram apps poison their own rows: after their checks
@@ -96,7 +105,10 @@ Each stub case works with all three stub modes of `--linked`. `prebuilt`
 uses the ld-built variant ELF (`make -C src/stubs/daisy-seed all
 experiments`). In `glue` and `table` mode the packer links the profile's
 components, with `--stub-add` and `--stub-remove` for the case, to the same
-component set as the variant (checked by the host tests).
+component set as the variant (checked by the host tests). `table` mode links
+every decoder of the library, which would add `dec_deflate_tab` to every case; the
+runner passes `--stub-remove dec_deflate_tab` for all but the `deflate` cases, so
+that each case's stub matches its prebuilt variant.
 
 Outputs go to `build/target/` (`<case>.elf`, `<case>.hex`). The exit status is
 1 if any case fails, and 2 for a usage error.
@@ -139,15 +151,48 @@ zero, could hide a stub that skipped a row. So before the reset, the runner
 writes `0xDEADBEEF` over each RAM row of the packed image. It reads the rows
 as `daisypack info` does, and takes every row except the in-place (XIP) ones,
 which the stub only verifies. For each row it writes the aligned word that
-holds the row's first byte and the one that holds its last byte. A row of
-4 KiB or more also gets one in the middle. A row at an odd address or with an
-odd size poisons the bytes next to it, too.
+holds the row's first byte, the one that holds its last byte, and the one
+that holds the byte at row start + k * 1024 for every k that stays inside the
+row (`POISON_STRIDE`). The app compares each row with its expected bytes, and
+stale RAM from a previous identical run would pass; with this spacing, a stub
+that skips any stretch of 1 KiB or more hits a poisoned word and fails. A row
+at an odd address or with an odd size poisons the bytes next to it, too.
+
+### Overrun guards
+
+The same words catch a stub that writes past a row. For each RAM row (not
+SDRAM) the four bytes before its start and the four after its end are guard
+bytes; their words are poisoned with the rest. After the run, the same
+invocation that reads the diagnostic words reads the guard words back (with
+the D2 SRAM clocks on, if any is in D2), and each guard byte must still hold
+its `0xDEADBEEF` byte (little-endian: offset 0 is `0xEF`, 1 `0xBE`, 2 `0xAD`,
+3 `0xDE`). A changed byte fails a case that expects a pass, with a reason such
+as `row 0x24001234+3001: byte 0x24001DED past its end overwritten (0x00)`; for
+the `table_crc` and `no_pass` cases it is only a note.
+
+A guard byte is left out when something legitimately owns it: any byte inside
+a row (adjacent rows own each other's neighbours); any byte inside an
+SHF_ALLOC section with a size in the app's ELF (the unpacked input; its
+startup writes `.data`, `.bss` and the like); the top half of DTCM
+(`0x20010000` to `0x2001FFFF`: stack and stub scratch); and any byte outside
+ITCM, DTCM, AXI SRAM and D2 SRAM. On stock-bl, also what the stock
+bootloader (v6.4) writes before it jumps (`STOCK_BL_RAM`, measured by
+poisoning one word in 64 over that RAM: parts of the low DTCM, the top of AXI
+SRAM and three small spans at the start of D2 SRAM). `flash-packed
+--read-diag` has no app ELF, so only the rows (and the bootloader's RAM) are
+owned there, and a changed guard byte is a note and never a failure.
+
+Two board facts the poisoning depends on [measured 2026-12-20]. ITCM and AXI
+SRAM hold a 32-bit write from the debugger in a buffer (their ECC works on
+64-bit words) until the next write to the same RAM, and a reset drops it: so
+the last word poisoned in each is written a second time. D2 SRAM writes stick,
+and so does backup SRAM and DTCM.
 
 The debugger can write D2 SRAM only while its bank clocks are on, so if any
 row is in D2 SRAM the runner first sets `RCC_AHB2ENR` bits 29 to 31 (SRAM1EN,
 SRAM2EN, SRAM3EN; address `0x580244DC`) by read-modify-write. `--dry-run`
-shows all of it. If the packed image does not exist yet, the dry run shows a
-placeholder in place of the poison words.
+shows all of it. If the packed image or the app ELF does not exist yet, the
+dry run shows a placeholder in place of the poison and guard words.
 
 ### boot_info
 

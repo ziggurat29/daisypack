@@ -7,8 +7,28 @@
 #error "define DS_STUB_ID to the variant's name"
 #endif
 
+/* A variant with dec_deflate_tab (the Makefile defines DS_STUB_DEFLATE_TAB for
+ * it; the table-driven default decoder) also decodes method 3, with its work
+ * area (dec_deflate_tab's work=) and the deepest chain of the stack rule:
+ * daisypack_core 16 + dispatch 8 + dec_deflate_tab's stack 288 + 32 for a
+ * fault exception frame = 344. */
+#if defined(DS_STUB_DEFLATE_TAB)
+#define DEFLATE_METHOD (1u << DP_METHOD_DEFLATE)
+#define STACK 344
+#define WORK_DEFLATE 2176
+#elif defined(DS_STUB_DEFLATE)
+/* dec_deflate (the bit-at-a-time alternative): stack 168, 16 + 8 + 168 + 32 */
+#define DEFLATE_METHOD (1u << DP_METHOD_DEFLATE)
+#define STACK 224
+#define WORK_DEFLATE 1024
+#else
+#define DEFLATE_METHOD 0
+#define STACK 96
+#define WORK_DEFLATE 0
+#endif
+
 #define METHODS ((1u << DP_METHOD_IN_PLACE) | (1u << DP_METHOD_STORED) | \
-                 (1u << DP_METHOD_LZ4) | (1u << DP_METHOD_ZERO))
+                 (1u << DP_METHOD_LZ4) | DEFLATE_METHOD | (1u << DP_METHOD_ZERO))
 
 __attribute__((section(".daisypack.info"), used))
 const struct daisypack_info daisypack_info = {
@@ -24,7 +44,7 @@ const struct daisypack_info daisypack_info = {
      * 16 + 24 = 40. Plus 32 for a fault exception frame: 88. The packer's
      * linker computes the same 88 by rule (core + dispatch + deepest
      * component + 32); 96 is kept here as 8 bytes of slack. */
-    .stack = 96,
-    .work = {0},
+    .stack = STACK,
+    .work = {[DP_METHOD_DEFLATE] = WORK_DEFLATE},
     .id = DS_STUB_ID,
 };

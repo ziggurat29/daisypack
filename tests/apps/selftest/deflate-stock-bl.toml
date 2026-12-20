@@ -1,0 +1,28 @@
+# Self-test app, layout "deflate", behind the stock Daisy bootloader.
+# Vectors, reset handler and check code run in place from QSPI. The rows load
+# into RAM as raw deflate (method 3, which makes the packer link the deflate
+# decoder into the stub): a row with matches, one at an odd address with an odd
+# size, an incompressible one (zlib stores it in stored blocks), one larger
+# than the 32 KiB window, and one in D2 SRAM1.
+profile = "daisy-seed-stock-bl"
+
+[defaults]
+method = "deflate"
+
+[sections.".text"]          # in place: verify-only row
+verify = true
+
+[sections.".r_df_mixed"]
+verify = true
+
+[sections.".r_df_odd"]      # odd address, odd size
+verify = true
+
+[sections.".r_df_stored"]   # incompressible: zlib emits stored blocks
+verify = true
+
+[sections.".r_df_big"]      # larger than the 32 KiB window
+verify = true
+
+[sections.".r_df_d2"]
+verify = true

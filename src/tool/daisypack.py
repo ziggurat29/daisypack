@@ -1132,7 +1132,7 @@ _THUMB_BRANCH = {R_ARM_THM_CALL: 1 << 24, R_ARM_THM_JUMP24: 1 << 24,
 
 COMP_KEYS = ("name", "version", "phase", "order", "method", "provides",
              "default", "requires", "stack", "work", "params", "leaves",
-             "desc", "role")
+             "desc", "role", "alt_decoder")
 COMP_MAIN_REQUIRED = ("version", "stack", "work", "leaves", "desc")
 ROLE_CACHE, ROLE_DISPATCH = "cache-maintenance", "dispatch"
 COMP_ROLES = (ROLE_CACHE, ROLE_DISPATCH)
@@ -1544,8 +1544,12 @@ def check_library(lib):
         for d in c.decoders:
             meths.setdefault(d.method, []).append(c.name)
     for m, who in sorted(meths.items()):
-        if len(who) > 1:
-            errs.append(f"method {m} is decoded by {', '.join(who)} (one each)")
+        # an alternative decoder (alt_decoder=1) is linked only when asked for,
+        # so a method may have one ordinary decoder and any number of those
+        std = [n for n in who if not comps[n].meta.get("alt_decoder")]
+        if len(who) > 1 and len(std) != 1:
+            errs.append(f"method {m} is decoded by {', '.join(who)} (one "
+                        f"each, or one and the rest alt_decoder=1)")
         if m == METHOD_IN_PLACE:
             errs.append(f"{who[0]}: method 0 (in place) is the core's")
 
@@ -1768,6 +1772,13 @@ class _Linker:
                         f"stub components {o} ({self.sel[o]}) and {name} ({why}) "
                         f"both define {s}" + (": they are alternatives, choose "
                                               "one" if alt else ""))
+        for d in c.decoders:
+            for o in self.sel:
+                if any(e.method == d.method for e in self.comps[o].decoders):
+                    raise DaisypackError(
+                        f"stub components {o} ({self.sel[o]}) and {name} "
+                        f"({why}) both decode {_METHOD_NAMES.get(d.method, d.method)}"
+                        f": choose one")
         self.sel[name] = why
         for h in c.hooks:
             self.mark(name, h.sec)
@@ -1931,13 +1942,20 @@ class _Linker:
         for m in need:
             if m in have:
                 continue
-            cands = [n for n in by_method.get(m, []) if n not in self.removed]
+            # an alt_decoder component is never picked on its own: it is in a
+            # stub only when the profile or --stub-add names it
+            cands = [n for n in by_method.get(m, []) if n not in self.removed
+                     and not self.comps[n].meta.get("alt_decoder")]
             mname = _METHOD_NAMES.get(m, f"method {m}")
             if not cands:
                 gone = [n for n in by_method.get(m, []) if n in self.removed]
                 if gone:
-                    raise DaisypackError(f"the rows use {mname}, but its decoder "
-                                         f"{gone[0]} was removed")
+                    if self.req.methods is not None and m in self.req.methods:
+                        raise DaisypackError(f"the rows use {mname}, but its "
+                                             f"decoder {gone[0]} was removed")
+                    # "all decoders" and no row needs this one: removing it is
+                    # how a stub leaves out a decoder it was never asked for
+                    continue
                 if self.req.methods is not None and m in self.req.methods:
                     raise DaisypackError(f"the rows use {mname}, but no "
                                          f"component of {self.lib.path.name} "

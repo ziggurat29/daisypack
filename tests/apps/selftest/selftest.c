@@ -15,6 +15,10 @@
  *            D2 SRAM3, rows at odd addresses with odd sizes, and zero-filled
  *            rows (gen_tables.py lists them)
  *
+ *   deflate  vectors and code run in place; five rows the config packs as raw
+ *            deflate (gen_tables.py lists them): with matches, at an odd
+ *            address, incompressible, larger than the 32 KiB window, in D2
+ *
  *   sdram    vectors and code run in place; rows in the 64 MiB SDRAM at
  *            0xC0000000 (first byte, last byte, odd address and size, 1 MiB
  *            zero-filled), one row in DTCM. The SDRAM is Device memory (the
@@ -35,6 +39,9 @@
  *   22 SDRAM zero, 1 MiB   23 SDRAM lz4, ends at the last byte   24 DTCM stored
  *   sdram-reinit: 100 + n is check n failing only after the SDRAM was
  *   initialised again (the first pass, with the stub's initialisation, passed).
+ *   deflate: 1 and 2 as above, then
+ *   25 mixed row   26 odd address and size   27 incompressible (stored blocks)
+ *   28 row larger than the 32 KiB window   29 D2 SRAM row
  *
  * After a pass the sdram layouts overwrite the first, last and (for rows of
  * 4 KiB or more) middle bytes of every SDRAM row with 0xDEADBEEF, so that the
@@ -51,6 +58,9 @@
 #endif
 #ifdef LAYOUT_SDRAM
 #include "sdram.h"
+#endif
+#ifdef LAYOUT_DEFLATE
+#include "deflate.h"
 #endif
 
 extern uint32_t _sidata, _sdata, _edata, _sbss, _ebss;
@@ -180,6 +190,29 @@ static void poison_sdram(void)
 }
 #endif
 
+#ifdef LAYOUT_DEFLATE
+/* Checks 25 to 29; 0 if all is well. */
+static uint32_t check_deflate(void)
+{
+    if (crc32(r_df_mixed, R_DF_MIXED_SIZE) != R_DF_MIXED_CRC) {
+        return 25;
+    }
+    if (crc32(r_df_odd, R_DF_ODD_SIZE) != R_DF_ODD_CRC) {
+        return 26;
+    }
+    if (crc32(r_df_stored, R_DF_STORED_SIZE) != R_DF_STORED_CRC) {
+        return 27;
+    }
+    if (crc32(r_df_big, R_DF_BIG_SIZE) != R_DF_BIG_CRC) {
+        return 28;
+    }
+    if (crc32(r_df_d2, R_DF_D2_SIZE) != R_DF_D2_CRC) {
+        return 29;
+    }
+    return 0;
+}
+#endif
+
 #ifdef LAYOUT_REGIONS
 /* Checks 9 to 18; 0 if all is well. */
 static uint32_t check_regions(void)
@@ -235,6 +268,8 @@ static uint32_t run_checks(void)
     return check_regions();
 #elif defined(LAYOUT_SDRAM)
     return check_sdram();
+#elif defined(LAYOUT_DEFLATE)
+    return check_deflate();
 #else
     if (crc32(tbl_comp, TBL_COMP_SIZE) != TBL_COMP_CRC) {
         return 3; /* compressible table */

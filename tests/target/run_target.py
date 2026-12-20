@@ -55,11 +55,20 @@ D2_SRAM = (0x30000000, 0x30048000)    # [start, end) of D2 SRAM1..3
 # the stub has brought it up. Rows there are never poisoned from here; the
 # app poisons them itself after a pass (selftest.c).
 SDRAM = (0xC0000000, 0xC4000000)
+# The other RAM the debugger can reach: [start, end). Guard bytes are only
+# checked inside these.
+ITCM = (0x00000000, 0x00010000)
+DTCM = (0x20000000, 0x20020000)
+AXI_SRAM = (0x24000000, 0x24080000)
+RAM_RANGES = (ITCM, DTCM, AXI_SRAM, D2_SRAM)
+# The top half of DTCM is the stack and the stub's scratch: always "owned".
+DTCM_TOP = (0x20010000, 0x20020000)
 
 BOOT_VERSION_V6_1 = 3             # what ds_boot_info writes (libDaisy's boot_info)
 BOOT_STATUS_INVALID = 0
 POISON = 0xDEADBEEF
-POISON_MIDDLE_MIN = 4096          # rows this big also get a word in the middle
+POISON_STRIDE = 1024              # a poisoned word in a row every this many bytes
+GUARD_LEN = 4                     # guard bytes on each side of a row
 
 APP_PASS = 0x600DF00D
 APP_FAIL_BASE = 0xBAD00000
@@ -88,7 +97,17 @@ class Prof:
     # a passing run must leave boot_info as (status, version) (the stub wrote
     # it at the hand-off); None when the stub does not write it
     expect_boot_info: tuple = None
+    # [(start, end)] of RAM something before the stub writes (a bootloader):
+    # guard bytes there are owned, not checked
+    owned: tuple = ()
 
+
+# What the stock bootloader (v6.4) writes before it jumps [measured
+# 2026-12-20: one word in 64 poisoned over D2, AXI and the low half of DTCM,
+# a stock-bl image with no rows there; the spans rounded out to 1 KiB]
+STOCK_BL_RAM = ((0x20002000, 0x20004C00), (0x24078000, 0x2407D000),
+                (0x30000000, 0x30000400), (0x30002000, 0x30002400),
+                (0x30004000, 0x30004400))
 
 PROFILES = {
     # ds_boot_info writes version 3, status INVALID: armed with the opposite,
@@ -97,7 +116,8 @@ PROFILES = {
                   (0xFFFFFFFF, 0), (BOOT_STATUS_INVALID, BOOT_VERSION_V6_1)),
     # the stock bootloader's DFU window is about 2 s before it jumps; it
     # reads boot_info.status, so that stays 0 and the stub leaves it alone
-    "stock-bl": Prof("stock-bl", (0x90040000, 0x907FF000), "qspi", 4.0),
+    "stock-bl": Prof("stock-bl", (0x90040000, 0x907FF000), "qspi", 4.0,
+                     owned=STOCK_BL_RAM),
 }
 # no-bl first: the stock bootloader is written once, and stays on the board.
 PROFILE_ORDER = ("no-bl", "stock-bl")
@@ -114,7 +134,7 @@ class RunnerError(Exception):
 class Case:
     name: str
     profile: str     # key of PROFILES
-    layout: str      # "ram", "mixed", "regions", "sdram" or "sdram-reinit"
+    layout: str      # "ram", "mixed", "regions", "sdram", "sdram-reinit" or "deflate"
     suffix: str = ""  # the stub variant is daisy-seed-<profile><suffix> (a
     #                   prebuilt ld variant, see variants.mk)
     # The same stub, linked by the packer (--linked glue|table): the
@@ -131,7 +151,8 @@ class Case:
     # Components a linked stub gets without being asked, because rows load
     # into a RAM range that requires them ([memory.X] requires): not passed
     # as --stub-add, but part of the variant's component set. (A prebuilt
-    # variant has to name them itself: the packer can only warn.)
+    # variant has to name them itself: the packer can only warn.) Also the
+    # decoder the rows' method needs (dec_deflate_tab), likewise linked unasked.
     needs: tuple = ()
 
     @property
@@ -170,6 +191,13 @@ class Case:
         return f"{self.layout} layout, stub {self.variant}; {outcome}{extra}"
 
 
+# The default deflate decoder (table-driven): in the library, but in no shipped
+# variant
+DEFLATE = "dec_deflate_tab"
+# Its bit-at-a-time alternative (an alt_decoder: the packer never picks it by
+# itself, so a linked stub gets it by --stub-add)
+DEFLATE_BIT = "dec_deflate"
+
 # Stub components of the launcher-left-caches-on cases (variants.mk)
 SIMLC = ("ds_timing", "ds_sim_launcher_caches")
 # No cache maintenance at all: ds_nomaint stands in for ds_cache_handoff (and
@@ -197,6 +225,16 @@ def all_cases():
                         needs=("ds_sdram_16mx32",),
                         what="as sdram, then the app initialises the SDRAM again "
                              "and checks again"))
+        # rows packed as raw deflate: the stub needs dec_deflate_tab, which a
+        # linked stub gets because the rows use method 3 (not a --stub-add)
+        out.append(Case(f"deflate-{prof}", prof, "deflate", "-deflate",
+                        needs=(DEFLATE,),
+                        what="rows as raw deflate: mixed, odd, stored blocks, "
+                             "over 32 KiB, D2"))
+        out.append(Case(f"deflate-bit-{prof}", prof, "deflate", "-deflate-bit",
+                        needs=(DEFLATE_BIT,),
+                        what="as deflate, with the bit-at-a-time decoder "
+                             "(--stub-add dec_deflate)"))
         # a launcher that left the caches on (ds_sim_launcher_caches)
         for layout in ("ram", "mixed"):
             out.append(Case(f"simlc-{layout}-{prof}", prof, layout, "-simlc", SIMLC,
@@ -319,19 +357,76 @@ def ram_rows(packed):
 
 def poison_addrs(rows):
     """Sorted, distinct word addresses to overwrite with POISON: for each
-    row the aligned word holding its first byte and the one holding its last
+    row the aligned word holding its first byte, the one holding its last
     byte (so an odd start or end is covered, and the bytes around it are
-    poisoned too), and for a large row one in the middle. Rows in the SDRAM
-    are left out: the FMC is off before the reset."""
+    poisoned too), and the one holding byte start + k * POISON_STRIDE for
+    every k that stays inside the row. The app compares each row with its
+    expected bytes, and stale RAM from an earlier identical run would pass;
+    with this spacing a stub that skips any stretch of POISON_STRIDE bytes or
+    more hits a poisoned word, and fails. Rows in the SDRAM are left out: the
+    FMC is off before the reset."""
     out = set()
     for addr, size in rows:
         if SDRAM[0] <= addr < SDRAM[1]:
             continue
         out.add(addr & ~3)
         out.add((addr + size - 1) & ~3)
-        if size >= POISON_MIDDLE_MIN:
-            out.add((addr + size // 2) & ~3)
+        out.update((addr + k) & ~3 for k in range(POISON_STRIDE, size, POISON_STRIDE))
     return sorted(out)
+
+
+def _within(a, rng):
+    return rng[0] <= a < rng[1]
+
+
+def alloc_ranges(elf):
+    """[(start, end)] of every SHF_ALLOC section with a size in the app's
+    ELF: what its startup code may legitimately write."""
+    return [(s.addr, s.addr + s.size) for s in dp.read_elf(elf).sections
+            if s.flags & dp.SHF_ALLOC and s.size]
+
+
+def guard_bytes(rows, alloc=()):
+    """Sorted [(byte address, row address, row size)]: the GUARD_LEN bytes
+    before and after each row (SDRAM rows excepted), a stub writing past
+    either end of the row would overwrite. Left out are the bytes that are
+    owned: in any row, in `alloc` (the app's sections), in the top half of
+    DTCM, or outside the known RAM."""
+    owned = [(a, a + n) for a, n in rows] + list(alloc) + [DTCM_TOP]
+    out = {}
+    for addr, size in rows:
+        if not size or _within(addr, SDRAM):
+            continue
+        for lo in (addr - GUARD_LEN, addr + size):
+            for b in range(lo, lo + GUARD_LEN):
+                if (any(_within(b, r) for r in RAM_RANGES)
+                        and not any(_within(b, o) for o in owned)):
+                    out.setdefault(b, (addr, size))
+    return sorted((b, *row) for b, row in out.items())
+
+
+def poison_plan(rows, alloc=()):
+    """(word addresses to poison, guard bytes): the rows' words, and the
+    words holding the guard bytes."""
+    guards = guard_bytes(rows, alloc)
+    return sorted(set(poison_addrs(rows)) | {b & ~3 for b, _, _ in guards}), guards
+
+
+def guard_words(guards):
+    return sorted({b & ~3 for b, _, _ in guards})
+
+
+def check_guards(guards, words):
+    """Reasons, one per guard byte that no longer holds its POISON byte;
+    `words` is {word address: value} as read back."""
+    why = []
+    for b, addr, size in guards:
+        got = (words[b & ~3] >> (8 * (b & 3))) & 0xFF
+        if got != (POISON >> (8 * (b & 3))) & 0xFF:
+            side = "before its start" if b < addr else "past its end"
+            why.append(f"row {_h(addr)}+{size}: byte {_h(b)} {side} "
+                       f"overwritten (0x{got:02X})")
+    return why
 
 
 # ---------------------------------------------------------------------------
@@ -373,6 +468,7 @@ class Diag:
     fail: int
     cycles: int
     app: int
+    words: dict = field(default_factory=dict)   # the guard words read back
 
     def lines(self):
         out = [f"app {_h(self.app)}  fail {_h(self.fail)}  boot_info status "
@@ -503,8 +599,16 @@ class Runner:
                  + self._rmw(regs, PWR_CR1, PWR_CR1_DBP, "PWR_CR1"))
         for a in poison:
             args += ["-w32", _h(a), _h(POISON)]
+        # ITCM and AXI SRAM (ECC over 64-bit words) hold a 32-bit write in a
+        # buffer until the next write to the same RAM, and a reset drops it
+        # [measured]: the last word poisoned in each would stay unpoisoned.
+        # Writing it again commits the first copy.
+        for rng in (ITCM, AXI_SRAM):
+            inside = [a for a in poison if _within(a, rng)]
+            if inside:
+                args += ["-w32", _h(inside[-1]), _h(POISON)]
         if unknown:
-            args += ["-w32", "<each row's first, last (and middle) word>", _h(POISON)]
+            args += ["-w32", "<each row's first, last and every 1 KiB word, and the guard words>", _h(POISON)]
         for a in (DIAG_FAIL, DIAG_CYCLES, DIAG_APP_RESULT, DIAG_RESERVED):
             args += ["-w32", _h(a), _h(0)]
         status, version = prof.arm_boot_info
@@ -514,36 +618,47 @@ class Runner:
         args += ["-hardRst"] if self.reset == "hard" else ["-rst"]
         self.cube(CONN_HOT, args, "poison rows, clear diag words and reset")
 
-    def read_diag(self):
-        regs = self.read_regs([RCC_AHB4ENR], "read RCC")
-        args = self._rmw(regs, RCC_AHB4ENR, RCC_AHB4ENR_BKPRAMEN, "RCC_AHB4ENR")
+    def read_diag(self, gwords=()):
+        """The diag words, and the guard words `gwords` (None: not known yet,
+        a dry run before the first pack)."""
+        unknown = gwords is None
+        gwords = [] if unknown else list(gwords)
+        d2 = unknown or any(_within(a, D2_SRAM) for a in gwords)
+        regs = self.read_regs([RCC_AHB4ENR] + ([RCC_AHB2ENR] if d2 else []), "read RCC")
+        args = self._rmw(regs, RCC_AHB2ENR, RCC_AHB2ENR_D2SRAM_ALL, "RCC_AHB2ENR") if d2 else []
+        args += self._rmw(regs, RCC_AHB4ENR, RCC_AHB4ENR_BKPRAMEN, "RCC_AHB4ENR")
         args += ["-r32", _h(BKPSRAM), "0xC", "-r32", _h(DIAG_FAIL), "0x10"]
-        out = self.cube(CONN_HOT, args, "read diag words")
+        for a in gwords:
+            args += ["-r32", _h(a), "4"]
+        if unknown:
+            args += ["-r32", "<each guard word>", "4"]
+        out = self.cube(CONN_HOT, args, "read diag and guard words")
         if self.dry:
             return None
         w = parse_r32(out)
         need = (BOOT_INFO_STATUS, BOOT_INFO_DATA, BOOT_INFO_VERSION, DIAG_FAIL,
                 DIAG_CYCLES, DIAG_APP_RESULT)
-        missing = [a for a in need if a not in w]
+        missing = [a for a in need + tuple(gwords) if a not in w]
         if missing:
             raise RunnerError("could not parse the -r32 output for "
                               + ", ".join(_h(a) for a in missing))
-        return Diag(*(w[a] for a in need))
+        return Diag(*(w[a] for a in need), words={a: w[a] for a in gwords})
 
-    def run_and_read(self, prof, poison=()):
+    def run_and_read(self, prof, poison=(), guards=()):
         """Reset, wait, read. With no --settle, while neither the app nor the
         stub has written a verdict yet, read again each second up to
         EXTRA_WAIT more: the regions app's checks, run in place from QSPI,
         take a little longer than the stock-bl wait [measured]."""
         self.arm_and_reset(prof, poison)
+        gw = None if guards is None else guard_words(guards)
         waited = self.settle if self.settle is not None else prof.wait
         self.wait(waited)
-        d = self.read_diag()
+        d = self.read_diag(gw)
         while (d is not None and self.settle is None and not d.app and not d.fail
                and waited < prof.wait + EXTRA_WAIT):
             self.wait(1.0)
             waited += 1.0
-            d = self.read_diag()
+            d = self.read_diag(gw)
         if d is not None and waited > prof.wait and (d.app or d.fail):
             self.say(f"    note: verdict written only after {waited:g} s")
         return d
@@ -612,6 +727,13 @@ def stub_args(case, linked):
     if linked is False:
         return ["--stub", case.stub], case.stub
     extra = []
+    if "--stub-all-decoders" in linked and not {DEFLATE, DEFLATE_BIT} & set(case.needs):
+        # every decoder of the library would include dec_deflate_tab, which the
+        # prebuilt variants of the other cases do not have (dec_deflate, the
+        # alt_decoder, is never included unasked)
+        extra += ["--stub-remove", DEFLATE]
+    if DEFLATE_BIT in case.needs:
+        extra += ["--stub-add", DEFLATE_BIT]
     for c in case.add:
         extra += ["--stub-add", c]
     for c in case.remove:
@@ -673,15 +795,24 @@ def run_case(case, r, bootloader, no_board, linked=False, via_unpack=False):
         if no_board:
             return Result(case, "PACKED")
         r.prepare(prof, case.hexfile, bootloader)
-        packed = ROOT / case.packed
-        poison = None if r.dry and not packed.is_file() else \
-            poison_addrs(ram_rows(packed))
-        d = r.run_and_read(prof, poison)
-    except RunnerError as e:
+        packed, app = ROOT / case.packed, ROOT / case.app
+        if r.dry and not (packed.is_file() and app.is_file()):
+            poison = guards = None       # the rows are not known yet
+        else:
+            poison, guards = poison_plan(ram_rows(packed),
+                                         alloc_ranges(app) + list(prof.owned))
+        d = r.run_and_read(prof, poison, guards)
+    except (RunnerError, dp.DaisypackError) as e:
         return Result(case, "FAIL", str(e).splitlines())
     if d is None:
         return Result(case, "DRY")
     ok, why = verdict(case, d)
+    bad = check_guards(guards, d.words)
+    if bad and case.expect == "pass":
+        ok = False
+        why += bad
+    else:
+        why += ["note: " + b for b in bad]
     return Result(case, "PASS" if ok else "FAIL", d.lines() + why)
 
 
@@ -795,7 +926,10 @@ def main_flash_packed(argv):
     ap.add_argument("--profile", required=True, choices=sorted(PROFILES))
     ap.add_argument("--read-diag", action="store_true",
                     help="poison the RAM rows, clear the diag words, reset, "
-                         "wait and read them")
+                         "wait and read them; also checks the guard bytes "
+                         "around the rows (only the rows count as owned, as "
+                         "there is no app ELF; a changed byte is a note, "
+                         "never a failure)")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--reset", choices=("hard", "soft"), default="hard")
     ap.add_argument("--settle", type=float, metavar="S")
@@ -823,8 +957,13 @@ def main_flash_packed(argv):
             write_hex(packed, hexpath, prof.region)
         r.prepare(prof, hexpath, bl)
         if a.read_diag:
-            d = r.run_and_read(prof, None if r.dry else poison_addrs(ram_rows(packed)))
-            for ln in d.lines() if d else []:
+            # no app ELF here: only the rows are owned, and a changed guard
+            # byte is a note, never a failure
+            poison, guards = (None, None) if r.dry else poison_plan(
+                ram_rows(packed), list(prof.owned))
+            d = r.run_and_read(prof, poison, guards)
+            for ln in (d.lines() + ["note: " + b for b in check_guards(guards, d.words)]
+                       if d else []):
                 print(f"  {ln}")
         else:
             r.cube(CONN_HOT, ["-hardRst"] if r.reset == "hard" else ["-rst"], "reset")

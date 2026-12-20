@@ -10,6 +10,8 @@ without them. The selection and check tests use synthetic objects
 (objbuild.py) and need nothing.
 """
 
+import dataclasses
+import re
 import struct
 import subprocess
 import sys
@@ -54,6 +56,21 @@ def lib_of(tmp_path, members):
 def daisy_lib():
     need(sv.ARCHIVE)
     return dp.load_library(sv.ARCHIVE)
+
+
+def variant_lib(comps):
+    """The library as `ld` sees one variant's list: a decoder-only component
+    the list does not name (dec_deflate_tab, in the shipped variants) is not
+    there. Without this, linking with every decoder (prune off) would pull it
+    in, as it should, but then not be what ld links for the list."""
+    lib = daisy_lib()
+    keep = {n: c for n, c in lib.comps.items()
+            if n in comps or not (c.decoders and not c.hooks)}
+    definers = {}
+    for c in keep.values():
+        for s in c.defs:
+            definers.setdefault(s, []).append(c.name)
+    return dataclasses.replace(lib, comps=keep, definers=definers)
 
 
 # ---------------------------------------------------------------------------
@@ -207,7 +224,7 @@ def test_equivalent_to_ld(name, comps, params):
     need(sv.ARCHIVE, ref)
     o = dp.LinkOptions(glue=False, prune=False, pack=False,
                        unsafe_no_cache_maintenance="nomaint" in name)
-    st = dp.link_stub(dp.load_library(sv.ARCHIVE),
+    st = dp.link_stub(variant_lib(comps),
                       dp.StubRequest(comps, params={k: (v, "variants.mk")
                                                     for k, v in params.items()}), o)
     va, want = load_bytes(ref)
@@ -446,7 +463,8 @@ def bl_target(img, at):
 
 def glue_link(name, methods=frozenset({0, 1, 2, 4}), **kw):
     comps = dict((n, c) for n, c, _p in sv.variants())[name]
-    return dp.link_stub(daisy_lib(), dp.StubRequest(comps, methods=set(methods)),
+    return dp.link_stub(variant_lib(comps),
+                        dp.StubRequest(comps, methods=set(methods)),
                         dp.LinkOptions(**kw))
 
 
@@ -676,6 +694,135 @@ def test_range_requires_cannot_be_removed(tmp_path):
             "[memory.sdram], which row .r_sd_lz4 loads into") in r.stderr
 
 
+# ---------------------------------------------------------------------------
+# Method 3: rows packed as deflate pull dec_deflate_tab in (it is in the
+# library, in none of the shipped variants)
+
+TABLE_FLAGS = ("--stub-table", "--stub-all-decoders", "--stub-ld-order")
+
+
+def has_bit(text):
+    """Whether the bit-at-a-time dec_deflate (not dec_deflate_tab) is named."""
+    return re.search(r"\bdec_deflate\b", text) is not None
+
+
+def test_deflate_rows_link_dec_deflate_tab(tmp_path):
+    for host in ("no-bl", "stock-bl"):
+        r, _ = pack(tmp_path, "deflate", host, "--dry-run")
+        assert "dec_deflate_tab" in r.stdout and not has_bit(r.stdout)
+        assert "decoder for method 3 (deflate), which the rows use" in r.stdout
+        assert "decoders 3 decode_deflate (dec_deflate_tab)" in r.stdout
+        assert "dec_lz4" not in r.stdout and "dec_zero" not in r.stdout
+        # the scratch is sized by the component's own work=, not the estimate
+        assert "+ deflate work 2,176 B" in r.stdout, r.stdout
+        assert "estimate" not in r.stdout and "decodes deflate" in r.stdout
+
+
+def test_dec_deflate_tab_dropped_when_no_row_uses_it(tmp_path):
+    for layout in ("mixed", "regions", "sdram"):
+        r, _ = pack(tmp_path, layout, "no-bl", "--dry-run")
+        assert "dec_deflate" not in r.stdout, layout
+        assert "deflate" not in r.stdout.split("scratch", 1)[1].splitlines()[0]
+
+
+def test_deflate_in_table_mode(tmp_path):
+    # every decoder of the library, as ld-order does for a variant list
+    r, _ = pack(tmp_path, "mixed", "no-bl", *TABLE_FLAGS, "--dry-run")
+    assert "decoder for method 3 (deflate); all decoders" in r.stdout
+    # left out on request (what the hardware runner does for the other cases);
+    # no row needs it, so that is not an error
+    r, _ = pack(tmp_path, "mixed", "no-bl", *TABLE_FLAGS, "--stub-remove",
+                "dec_deflate_tab", "--dry-run")
+    assert "dec_deflate" not in r.stdout
+    # but a row that uses it refuses the removal
+    r, _ = pack(tmp_path, "deflate", "no-bl", *TABLE_FLAGS, "--stub-remove",
+                "dec_deflate_tab", "--dry-run", ok=False)
+    assert r.returncode == 1
+    assert ("the rows use deflate, but its decoder dec_deflate_tab was removed"
+            in r.stderr)
+    r, _ = pack(tmp_path, "deflate", "no-bl", *TABLE_FLAGS, "--dry-run")
+    assert "decoders 1 decode_stored" in r.stdout and "3 decode_deflate" in r.stdout
+
+
+def test_alt_decoder_is_never_picked_unasked(tmp_path):
+    # both decoders of method 3 are in the library; the default (the
+    # table-driven one) is used, whether the rows use deflate or every decoder
+    # is wanted
+    for extra in ((), TABLE_FLAGS):
+        r, _ = pack(tmp_path, "deflate", "no-bl", *extra, "--dry-run")
+        assert "dec_deflate_tab" in r.stdout and not has_bit(r.stdout)
+    r, _ = pack(tmp_path, "mixed", "no-bl", *TABLE_FLAGS, "--dry-run")
+    assert not has_bit(r.stdout)
+    # removing the default does not bring the alternative in
+    r, _ = pack(tmp_path, "deflate", "no-bl", "--stub-remove", "dec_deflate_tab",
+                "--dry-run", ok=False)
+    assert ("the rows use deflate, but its decoder dec_deflate_tab was removed"
+            in r.stderr)
+    r, _ = pack(tmp_path, "mixed", "no-bl", *TABLE_FLAGS, "--stub-remove",
+                "dec_deflate_tab", "--dry-run")
+    assert "dec_deflate" not in r.stdout
+
+
+def test_alt_decoder_by_stub_add(tmp_path):
+    for extra in ((), TABLE_FLAGS):
+        r, _ = pack(tmp_path, "deflate", "no-bl", "--stub-add", "dec_deflate",
+                    *extra, "--dry-run")
+        assert has_bit(r.stdout)
+        if not extra:
+            assert "decoders 3 decode_deflate (dec_deflate)" in r.stdout
+        assert "+ deflate work 1,024 B" in r.stdout, r.stdout
+        assert "dec_deflate_tab" not in r.stdout
+    # two decoders of one method in one stub is an error
+    r, _ = pack(tmp_path, "deflate", "no-bl", "--stub-add", "dec_deflate",
+                "--stub-add", "dec_deflate_tab", "--dry-run", ok=False)
+    assert r.returncode == 1 and "both decode deflate: choose one" in r.stderr
+
+
+def test_glue_link_of_the_deflate_bit_variant():
+    comps = dict((n, c) for n, c, _p in sv.variants())["daisy-seed-no-bl-deflate-bit"]
+    assert "dec_deflate" in comps and "dec_deflate_tab" not in comps
+    st = glue_link("daisy-seed-no-bl-deflate-bit", methods={0, 3})
+    assert "dec_deflate" in st.linked.order
+    assert "dec_deflate_tab" not in st.linked.order
+    assert st.info.work[3] == 1024 and set(st.info.methods) >= {0, 3}
+    assert st.info.stack == 224
+
+
+def test_glue_link_of_the_deflate_variant():
+    comps = dict((n, c) for n, c, _p in sv.variants())["daisy-seed-no-bl-deflate"]
+    assert "dec_deflate_tab" in comps and "dec_deflate" not in comps
+    st = glue_link("daisy-seed-no-bl-deflate", methods={0, 3})
+    assert "dec_deflate_tab" in st.linked.order and "dec_lz4" not in st.linked.order
+    assert st.info.work[3] == 2176 and set(st.info.methods) >= {0, 3}
+    assert st.info.stack == 344
+    # a stub without rows that use deflate has no dec_deflate_tab and no work area
+    st = glue_link("daisy-seed-no-bl-deflate", methods={0, 2, 4})
+    assert "dec_deflate_tab" not in st.linked.order and st.info.work[3] == 0
+
+
+def test_prebuilt_deflate_variant_packs_with_its_real_work_area(tmp_path):
+    for host in ("no-bl", "stock-bl"):
+        elf = sv.stub_elf(f"daisy-seed-{host}-deflate")
+        app = APPS / f"selftest-deflate-{host}.elf"
+        need(elf, app)
+        r = subprocess.run(
+            [sys.executable, str(SCRIPT), "pack", str(app), "-c",
+             str(APP_CFG / f"deflate-{host}.toml"), "--profile-dir",
+             str(PROFILE_DIR), "--stub", str(elf), "--dry-run"],
+            capture_output=True, text=True, cwd=ROOT)
+        assert r.returncode == 0, r.stderr
+        assert "deflate work 2,176 B" in r.stdout and "estimate" not in r.stdout
+    # a shipped variant has no deflate decoder: the packer refuses
+    elf = sv.stub_elf("daisy-seed-no-bl")
+    need(elf)
+    r = subprocess.run(
+        [sys.executable, str(SCRIPT), "pack", str(APPS / "selftest-deflate-no-bl.elf"),
+         "-c", str(APP_CFG / "deflate-no-bl.toml"), "--profile-dir",
+         str(PROFILE_DIR), "--stub", str(elf), "--dry-run"],
+        capture_output=True, text=True, cwd=ROOT)
+    assert r.returncode == 1 and "method deflate is not decoded by stub" in r.stderr
+
+
 def write_profile(tmp_path, body):
     need(sv.ARCHIVE)
     p = tmp_path / "p.toml"
@@ -856,6 +1003,30 @@ def test_linked_stored_lz4_zero_rows(glue):
     img, exp = ts.make(rows, st, syms)
     ts.check_success(img, exp)
     assert img.mem(0x24004000, 0x200) == bytes(0x200)
+
+
+@pytest.mark.parametrize("glue", [True, False])
+def test_linked_deflate_rows(glue):
+    """Deflate rows through a linked stub (scratch work area and all), with the
+    row CRC check, one bad row, and a row of the wrong size."""
+    st, syms = linked_for_image({0, 1, 3}, glue=glue)
+    assert st.info.work[3] == 2176
+    data = (b"deflate row text, " * 300) + bytes(range(256)) * 20
+    rows = [ts.stored(ts.APP_VECTORS, ts.row_vectors()),
+            (dict(lma=0x24001000, size=len(data), method=3, flags=1,
+                  crc=stubemu.crc32(data), payload=daisypack_deflate(data)), data),
+            (dict(lma=0x24010001, size=len(data), method=3,
+                  payload=daisypack_deflate(data)), data)]
+    img, exp = ts.make(rows, st, syms)
+    ts.check_success(img, exp)
+    bad = [rows[0], (dict(lma=0x24001000, size=len(data) + 1, method=3,
+                          payload=daisypack_deflate(data)), b"")]
+    img, _ = ts.make(bad, st, syms)
+    assert img.run() == ("fail", ts.F_DECODE)
+
+
+def daisypack_deflate(data):
+    return dp.COMPRESSORS["deflate"][1](data)
 
 
 def test_pruned_stub_fails_cleanly_on_an_unused_method():

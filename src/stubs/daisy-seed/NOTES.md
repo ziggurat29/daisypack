@@ -211,6 +211,24 @@ relevant.
   I and I+D) pass. The real app enumerates USB after the I+D stub on
   stock-bl.
 
+  **Deflate, same app [measured 2026-12-19]** (one deflate row, 96,669 B
+  payload; linked stubs with `ds_timing`, and `ds_cache_enable` for I+D;
+  LZ4 re-measured alongside in brackets):
+  - no-bl: caches off 79.2 M cycles, 1,238 ms (LZ4 92 ms); I+D 19.0 M
+    cycles, **297 ms** (LZ4 14.0 ms);
+  - stock-bl: caches off 709 M cycles, 11,075 ms (LZ4 859 ms); I+D 19.0 M
+    cycles, **297 ms** (LZ4 13.9 ms).
+
+  That is `dec_deflate`, bit-at-a-time (design section 9). The table-driven
+  `dec_deflate_tab`, now the default **[measured 2026-12-20]**:
+  - no-bl: caches off 18.7 M cycles, 292 ms; I+D 5.78 M cycles, **90 ms**;
+  - stock-bl: caches off 149 M cycles, 2,324 ms; I+D 5.75 M cycles,
+    **90 ms**.
+
+  With deflate rows the cache component is effectively required; on
+  stock-bl without it the decode takes 2.3 s (11 s bit-at-a-time), which
+  looks like a dead board.
+
   **Cost.** The I-cache adds 128 B to the stub, and I+D adds 268 B
   (timing stub 932 B, I+D 1200 B).
 
@@ -328,6 +346,7 @@ Variants (component lists; the generic ones, `ds_bkp`, `ds_d2sram_clock` and
 | `-simlc` | | | `ds_timing`, `ds_sim_launcher_caches` |
 | `daisy-seed-no-bl-simlc-nomaint` | as no-bl | `ds_nomaint` in place of `ds_cache_handoff` and `ds_ccr_now` | `ds_timing`, `ds_sim_launcher_caches` |
 | `-sdram` (both hosts; experiments) | as the shipped variant | as above | `ds_sdram_16mx32`: what a linked stub gets when a row loads into SDRAM, as a prebuilt stub for the hardware cases |
+| `-deflate`, `-deflate-bit` (both hosts; experiments) | as the shipped variant | as above | `dec_deflate_tab` (the table-driven method-3 decoder, the default), or `dec_deflate` (the smaller bit-at-a-time one, an `alt_decoder`: the packer links it only for `--stub-add dec_deflate`, never by itself) |
 
 **Order of operations**, each phase a table in sort-key order:
 

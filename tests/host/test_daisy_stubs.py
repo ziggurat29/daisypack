@@ -36,7 +36,7 @@ GPIOC_MODER, GPIOC_BSRR = 0x58020800, 0x58020818
 DWT_CYCCNT = 0xE0001004
 
 REGION = {"stock-bl": 0x90040000, "no-bl": 0x08000000}
-LAYOUTS = ("ram", "mixed", "regions", "sdram", "sdram-reinit")
+LAYOUTS = ("ram", "mixed", "regions", "sdram", "sdram-reinit", "deflate")
 VARIANTS = [(host, timing) for host in ("stock-bl", "no-bl")
             for timing in (False, True)]
 SDRAM = (0xC0000000, 0xC4000000)
@@ -48,7 +48,12 @@ def sdram_layout(layout):
 
 def vname(host, timing, layout=""):
     """The prebuilt variant: the sdram layouts need ds_sdram_16mx32, which is in the
-    -sdram variants (a linked stub gets it from the profile's `requires`)."""
+    -sdram variants (a linked stub gets it from the profile's `requires`); the
+    deflate layout needs dec_deflate_tab, which is in the -deflate variants."""
+    if layout == "deflate":
+        if timing:
+            pytest.skip("no timing variant with dec_deflate_tab")
+        return f"daisy-seed-{host}-deflate"
     if sdram_layout(layout):
         if timing:
             pytest.skip("no timing variant with ds_sdram_16mx32")
@@ -151,6 +156,42 @@ def test_stub_info(host, timing, capsys):
         print(f"\n[{info.id}] loadable size {stub.size} B, stack {info.stack} B")
 
 
+@pytest.mark.parametrize("host", ["stock-bl", "no-bl"])
+def test_deflate_stub_info(host, capsys):
+    """The -deflate variants say they decode method 3, and what it needs."""
+    elf = stub_elf(host, False, "deflate")
+    need(elf)
+    info = daisypack.read_stub(elf).info
+    methods = info.methods
+    if isinstance(methods, int):
+        methods = {n for n in range(32) if methods >> n & 1}
+    assert set(methods) == {0, 1, 2, 3, 4}
+    assert list(info.work) == [0, 0, 0, 2176, 0, 0, 0, 0]
+    assert info.stack % 8 == 0 and info.stack >= 344
+    with capsys.disabled():
+        print(f"\n[{info.id}] loadable size {daisypack.read_stub(elf).size} B, "
+              f"stack {info.stack} B, work {info.work[3]} B")
+
+
+@pytest.mark.parametrize("host", ["stock-bl", "no-bl"])
+def test_deflate_bit_stub_info(host, capsys):
+    """The -deflate-bit variants decode method 3 with the bit-at-a-time
+    decoder: a smaller work area and stack than dec_deflate_tab's."""
+    elf = STUBS / f"daisy-seed-{host}-deflate-bit" / f"daisy-seed-{host}-deflate-bit.elf"
+    need(elf)
+    st = daisypack.read_stub(elf)
+    methods = st.info.methods
+    if isinstance(methods, int):
+        methods = {n for n in range(32) if methods >> n & 1}
+    assert set(methods) == {0, 1, 2, 3, 4}
+    assert list(st.info.work) == [0, 0, 0, 1024, 0, 0, 0, 0]
+    assert st.info.stack % 8 == 0 and st.info.stack >= 224
+    default = daisypack.read_stub(stub_elf(host, False, "deflate"))
+    with capsys.disabled():
+        print(f"\n[{st.info.id}] loadable size {st.size} B (dec_deflate_tab variant "
+              f"{default.size} B), stack {st.info.stack} B, work {st.info.work[3]} B")
+
+
 # ---------------------------------------------------------------------------
 # The self-test app, loaded by each stub variant
 
@@ -204,7 +245,7 @@ def test_rows_loaded(tmp_path_factory, layout):
     zeroed = [s for s in daisypack.nobits_sections(ie)
               if s.name == ".zero_buf" or s.name.startswith(".z_")]
     assert len(zeroed) == {"ram": 0, "mixed": 1, "regions": 4, "sdram": 1,
-                           "sdram-reinit": 1}[layout]
+                           "sdram-reinit": 1, "deflate": 0}[layout]
     for zb in zeroed:
         want = bytes(zb.size)
         if SDRAM[0] <= zb.addr < SDRAM[1]:

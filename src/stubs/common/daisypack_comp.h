@@ -37,6 +37,9 @@
  *             default, in .rodata, which the packer may patch
  *   leaves    free text: what the component leaves changed for the app
  *   desc      one line of text
+ *   alt_decoder  1: a second decoder for a method that has an ordinary one.
+ *             The packer never picks it by itself; a stub has it only when
+ *             asked for by name (--stub-add), instead of the ordinary one
  *   role      what the stub builder must treat specially, if anything:
  *               cache-maintenance  the hand-off cache maintenance; the only
  *                         role that may register a hook at handoff 99999,

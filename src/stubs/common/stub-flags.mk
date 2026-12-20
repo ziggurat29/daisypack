@@ -16,6 +16,10 @@ STUB_AR     ?= arm-none-eabi-ar
 STUB_COMMON_SRCS := head.S core.c crc32.c fill.c dec_stored.c dec_zero.c \
     dec_lz4.c dispatch.c
 
+# Common components a stub may add to its list, but which are not in every
+# stub (a board that builds a component archive compiles them too).
+STUB_OPTIONAL_SRCS := dec_deflate.c dec_deflate_tab.c
+
 STUB_CFLAGS := -mcpu=cortex-m7 -mthumb -mfloat-abi=soft -Os -ffreestanding \
     -nostdlib -fno-builtin -fno-tree-loop-distribute-patterns \
     -ffunction-sections -fdata-sections -fno-unwind-tables \

@@ -742,8 +742,46 @@ section. The decoders a profile's stub includes are part of that profile.
   from our compressor, not a dependency.
 - **Reference unpacker.** `unpack_row()` in `daisypack.py` decodes every
   method strictly. It is the host-side oracle for stub tests.
-- **Deflate** uses `zlib` on the host (stdlib), and a decoder from `libs/` on
-  the stub side when it is added.
+- **Deflate** uses `zlib` on the host (stdlib, level 9, raw). The stub's
+  decoders are ours, written from RFC 1951 (no `libs/`). The host's output
+  for a given ELF can depend on the zlib build; the stub accepts any valid
+  stream, so this affects only byte-for-byte reproducibility. An encoder of
+  our own is a later option.
+- **Two deflate decoders.** `dec_deflate_tab` (table-driven) is the default.
+  `dec_deflate` (bit-at-a-time, smaller and about 3x slower) is kept as an
+  alternative, chosen with `--stub-add dec_deflate`. A component that is an
+  alternative carries `alt_decoder=1`; the packer never picks one unasked,
+  and two decoders for one method in one stub is an error.
+
+**Deflate against LZ4 [measured 2026-12-19/20]** (the same 145,944 B image
+as one row into AXI SRAM, Daisy Seed, 64 MHz HSI, linked stubs with the
+timing component; times are stub entry to hand-off):
+
+| | LZ4 | `dec_deflate_tab` | `dec_deflate` |
+|---|---|---|---|
+| payload | 111,121 B | 96,669 B | 96,669 B |
+| decoder in the stub | 228 B | 1,804 B | 1,116 B |
+| scratch | stack only | +2,176 B work, stack 344 B | +1,024 B work, stack 224 B |
+| internal flash, caches off | 92 ms | 292 ms | 1,238 ms |
+| internal flash, I+D caches | 14.0 ms | 90 ms | 297 ms |
+| QSPI, caches off | 859 ms | 2,324 ms | 11,075 ms |
+| QSPI, I+D caches | 13.9 ms | 90 ms | 297 ms |
+
+So deflate saves about 12.9 KB of image net of the table decoder (13.6 KB
+with the bit-at-a-time one), for about 6.5x LZ4's decode time with caches
+on (21x for bit-at-a-time). Without caches, deflate from QSPI is not usable
+with either. LZ4 is the choice for most images; deflate is for when the
+extra ~13% matters.
+
+How the table decoder got there (I+D caches, internal flash): lookup tables
+of 9 bits (literal/length) and 6 bits (distance) with a bit-at-a-time walk
+for longer codes that scanned the code lengths, 252 ms. Wider tables showed
+the walk dominated: 10/8 bits 128 ms (2,944 B work), 11/9 bits 114 ms
+(5,504 B). Keeping 9/6 but giving the walk a list of the long codes'
+symbols sorted by length: 111 ms. Inlining the bit-buffer top-up and the
+per-symbol lookup: 90 ms (+184 B). Further gains (a word-wide match copy, a
+tighter literal loop) look like 10-20%; LZ4's per-byte cost is of another
+order.
 
 ## 10. Open questions
 
@@ -1371,8 +1409,16 @@ The number of possible stubs grows quickly, so testing is per part:
    (`sdram-*`, `sdram-reinit-*`) pass on both Daisy profiles; an app that
    initialises the SDRAM again keeps the loaded rows (`NOTES.md` section
    10). Not yet tried: a run with libDaisy's own initialisation.
-5. Add the deflate decoder, as the first component-only compressor.
-6. Measure the I-cache component for decoding from QSPI.
+5. **[done 2026-12-19]** Add the deflate decoder, as the first
+   component-only compressor. Built: `dec_deflate` (`src/stubs/common`), our
+   own from RFC 1951, 1,109 B linked, work area 1,024 B, stack 168 B.
+   **[2026-12-20]** `dec_deflate_tab`, table-driven, about 3x faster:
+   1,804 B linked, work area 2,176 B, stack 288 B. It is now the default;
+   `dec_deflate` stays as an alternative. Neither is in a shipped prebuilt
+   variant; a linked stub gets one only when a row is deflate. Figures
+   against LZ4 are in section 9.
+6. **[done 2026-12-19]** Measure the I-cache component for decoding from
+   QSPI: see section 9 and the Daisy Seed `NOTES.md` section 8.
 7. Decide the bundle form (13.8).
 
 Sources (13.11) come after all of these.

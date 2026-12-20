@@ -30,7 +30,7 @@ STUB_CFLAGS += -I. -Icomponents
 # ---------------------------------------------------------------------------
 # Components
 
-COMMON_COMPS := $(basename $(STUB_COMMON_SRCS))
+COMMON_COMPS := $(basename $(STUB_COMMON_SRCS) $(STUB_OPTIONAL_SRCS))
 DS_COMPS := ds_bkp ds_d2sram_clock ds_cache_util ds_cache_handoff ds_ccr_now \
             ds_cache_enable ds_boot_info ds_fpu_enable ds_timing ds_fail_dfu \
             ds_fail_blink ds_probe ds_sim_launcher_caches ds_nomaint \
@@ -86,7 +86,7 @@ $$(BUILD)/$(1):
 	mkdir -p $$@
 
 $$(BUILD)/$(1)/info.o: info.c | $$(BUILD)/$(1)
-	$$(STUB_CC) $$(STUB_CFLAGS) '-DDS_STUB_ID="$(1)"' -c $$< -o $$@
+	$$(STUB_CC) $$(STUB_CFLAGS) '-DDS_STUB_ID="$(1)"' $$(if $$(filter dec_deflate,$$(COMPS_$(1))),-DDS_STUB_DEFLATE) $$(if $$(filter dec_deflate_tab,$$(COMPS_$(1))),-DDS_STUB_DEFLATE_TAB) -c $$< -o $$@
 
 $$(BUILD)/$(1)/%.o: %.c | $$(BUILD)/$(1)
 	$$(STUB_CC) $$(STUB_CFLAGS) $$(PRIVFLAGS_$(1)) -c $$< -o $$@

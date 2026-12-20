@@ -93,9 +93,10 @@ def test_write_hex_outside_region(tmp_path):
 def test_cases():
     cases = rt.all_cases()
     names = [c.name for c in cases]
-    assert len(names) == len(set(names)) == 22
+    assert len(names) == len(set(names)) == 26
     for prof in ("stock-bl", "no-bl"):
         assert f"sdram-{prof}" in names and f"sdram-reinit-{prof}" in names
+        assert f"deflate-{prof}" in names and f"deflate-bit-{prof}" in names
         for layout in ("ram", "mixed"):
             for t in ("", "-timing"):
                 assert f"{layout}-{prof}{t}" in names
@@ -139,8 +140,12 @@ def test_case_stub_components_match_variants_mk():
             "stock-bl": {"ds_d2sram_clock", "ds_fail_dfu", "ds_cache_handoff"}}
     for c in rt.all_cases():
         assert not set(c.needs) & set(c.add), c.name
-        linked = (base[c.profile] | set(c.add) | set(c.needs)) - set(c.remove)
+        linked = {x for x in (base[c.profile] | set(c.add) | set(c.needs))
+                  if x.startswith("ds_")} - set(c.remove)
         want = {x for x in ld[c.variant] if x.startswith("ds_")}
+        # the deflate decoder is in the variants of the deflate cases only
+        assert (rt.DEFLATE in c.needs) == ("dec_deflate_tab" in ld[c.variant]), c.name
+        assert (rt.DEFLATE_BIT in c.needs) == ("dec_deflate" in ld[c.variant]), c.name
         # helpers (ds_bkp, ds_cache_util, ds_ccr_now) are pulled in by symbol
         # in a linked stub, and the variant lists them
         helpers = {"ds_bkp", "ds_cache_util", "ds_ccr_now"}
@@ -167,6 +172,47 @@ def test_stub_args():
                     "daisy-seed-no-bl-simlc-nomaint.elf"]
     assert rt.stub_args(cases["regions-no-bl"], [])[0] == \
         ["--stub-library", rt.STUB_LIBRARY]
+
+
+def test_deflate_cases():
+    cases = {c.name: c for c in rt.all_cases()}
+    for prof in ("no-bl", "stock-bl"):
+        c = cases[f"deflate-{prof}"]
+        assert c.layout == "deflate" and c.variant == f"daisy-seed-{prof}-deflate"
+        assert c.needs == ("dec_deflate_tab",) and c.add == ()
+        assert c.app == f"build/apps/selftest/selftest-deflate-{prof}.elf"
+        assert c.config == f"tests/apps/selftest/deflate-{prof}.toml"
+    table = ["--stub-table", "--stub-all-decoders", "--stub-ld-order"]
+    # glue mode links the decoder because the rows use it, with nothing said
+    assert rt.stub_args(cases["deflate-no-bl"], [])[0] == \
+        ["--stub-library", rt.STUB_LIBRARY]
+    # table mode (every decoder of the library): the deflate cases keep it, and
+    # every other case leaves it out, as its prebuilt variant does
+    assert "dec_deflate_tab" not in rt.stub_args(cases["deflate-no-bl"], table)[0]
+    for name in ("ram-no-bl", "sdram-stock-bl", "regions-no-bl"):
+        a = rt.stub_args(cases[name], table)[0]
+        assert a[a.index("--stub-remove") + 1] == "dec_deflate_tab", name
+        assert "--stub-remove" not in rt.stub_args(cases[name], [])[0]
+        assert "dec_deflate" not in rt.stub_args(cases[name], table)[0]
+
+
+def test_deflate_bit_cases():
+    cases = {c.name: c for c in rt.all_cases()}
+    table = ["--stub-table", "--stub-all-decoders", "--stub-ld-order"]
+    for prof in ("no-bl", "stock-bl"):
+        c = cases[f"deflate-bit-{prof}"]
+        assert c.layout == "deflate" and c.variant == f"daisy-seed-{prof}-deflate-bit"
+        assert c.needs == ("dec_deflate",) and c.add == ()
+        # the same app and profile config as the other decoder's case
+        assert c.app == cases[f"deflate-{prof}"].app
+        assert c.config == cases[f"deflate-{prof}"].config
+        # the packer would pick dec_deflate_tab by itself: the case asks for the
+        # other, and does not remove (or get) the default in table mode either
+        for linked in ([], table):
+            a = rt.stub_args(c, linked)[0]
+            assert a[a.index("--stub-add") + 1] == "dec_deflate"
+            assert "dec_deflate_tab" not in a[a.index("--stub-add") + 2:]
+            assert "--stub-remove" not in a
 
 
 def test_select_cases():
@@ -235,17 +281,107 @@ def test_poison_addrs():
     # a one-byte row is one word; an end exactly on a word boundary
     assert rt.poison_addrs([(0x30047FFF, 1)]) == [0x30047FFC]
     assert rt.poison_addrs([(0x0000FFFC, 4)]) == [0x0000FFFC]
-    # a row that ends on the last byte of ITCM, and is large: a middle word too
+    # a row that ends on the last byte of ITCM: a word every 1 KiB
     got = rt.poison_addrs([(0x10000 - 24576, 24576)])
-    assert got == [0xA000, 0xA000 + 12288, 0xFFFC]
+    assert got == [0xA000 + 1024 * k for k in range(24)] + [0xFFFC]
+    # exactly 1024 bytes: no stride word (the last word is the one at +1020);
+    # 1025: the word at +1024 is the last byte's
+    assert rt.poison_addrs([(0x24000000, 1024)]) == [0x24000000, 0x240003FC]
+    assert rt.poison_addrs([(0x24000000, 1025)]) == [0x24000000, 0x24000400]
+    # an odd start: start + k * 1024 is aligned down
+    assert rt.poison_addrs([(0x30000003, 2100)]) == \
+        [0x30000000, 0x30000400, 0x30000800, 0x30000834]
     # distinct and sorted across rows that share a word
     assert rt.poison_addrs([(0x30002003, 3001), (0x30000001, 10),
                             (0x30000009, 3)]) == \
-        [0x30000000, 0x30000008, 0x30002000, 0x30002BB8]
+        [0x30000000, 0x30000008, 0x30002000, 0x30002400, 0x30002800, 0x30002BB8]
     assert rt.poison_addrs([]) == []
     # SDRAM rows are never poisoned from the debugger: the FMC is off
     assert rt.poison_addrs([(0xC0000000, 6144), (0xC3FFE890, 6000),
                             (0x20008000, 16)]) == [0x20008000, 0x2000800C]
+
+
+def gb(rows, alloc=()):
+    return [b for b, _, _ in rt.guard_bytes(rows, alloc)]
+
+
+def test_guard_bytes_odd_and_aligned():
+    # aligned row: the four bytes each side
+    assert gb([(0x24001000, 0x100)]) == [0x24000FFC, 0x24000FFD, 0x24000FFE,
+                                         0x24000FFF, 0x24001100, 0x24001101,
+                                         0x24001102, 0x24001103]
+    # odd start and end: the same, bytewise (the words are 0x...0FFC/..1100 and
+    # ...1100/..1104 for 0x24001001..0x24001101)
+    g = rt.guard_bytes([(0x24001001, 0x100)])
+    assert [b for b, _, _ in g] == [0x24000FFD, 0x24000FFE, 0x24000FFF, 0x24001000,
+                                    0x24001101, 0x24001102, 0x24001103, 0x24001104]
+    assert all((a, n) == (0x24001001, 0x100) for _, a, n in g)
+    assert rt.guard_words(g) == [0x24000FFC, 0x24001000, 0x24001100, 0x24001104]
+
+
+def test_guard_bytes_owned():
+    # adjacent rows own each other's neighbours; the outer sides stay
+    assert gb([(0x24001000, 0x100), (0x24001100, 0x100)]) == \
+        [0x24000FFC, 0x24000FFD, 0x24000FFE, 0x24000FFF,
+         0x24001200, 0x24001201, 0x24001202, 0x24001203]
+    # a gap of 2 bytes: the gap bytes are in both rows' guards, listed once
+    g = gb([(0x24001000, 0x100), (0x24001102, 0x10)])
+    assert g.count(0x24001100) == 1 and 0x24001102 not in g
+    # app sections own bytes (.bss right after the row, and before it)
+    g = gb([(0x24001000, 0x100)], [(0x24001100, 0x24001102), (0x24000000, 0x24000FFE)])
+    assert g == [0x24000FFE, 0x24000FFF, 0x24001102, 0x24001103]
+    # the top half of DTCM is owned: a row ending 2 bytes short of it keeps
+    # only those 2 after-bytes; a row inside it has no guards at all
+    assert gb([(0x2000F000, 0xFFE)]) == [0x2000EFFC, 0x2000EFFD, 0x2000EFFE,
+                                         0x2000EFFF, 0x2000FFFE, 0x2000FFFF]
+    assert gb([(0x20010004, 0x10)]) == []
+    # outside the known RAM: below ITCM, the start of AXI SRAM, the end of
+    # D2 SRAM, and the end of AXI SRAM
+    assert gb([(0x00000000, 16)]) == [16, 17, 18, 19]
+    assert gb([(0x24000000, 16)]) == [0x24000010 + i for i in range(4)]
+    assert gb([(0x30047FF0, 16)]) == [0x30047FEC + i for i in range(4)]
+    assert gb([(0x2407FFF0, 16)]) == [0x2407FFEC + i for i in range(4)]
+    # SDRAM rows have no guards; and owned bytes of other RAM stay out
+    assert gb([(0xC0000000, 6144), (0xC3FFE890, 6000)]) == []
+    assert gb([(0xC0000000, 6144), (0x24000100, 8)]) == \
+        [0x240000FC + i for i in range(4)] + [0x24000108 + i for i in range(4)]
+
+
+def test_check_guards():
+    rows = [(0x24001234, 3001)]
+    g = rt.guard_bytes(rows)
+    words = {w: rt.POISON for w in rt.guard_words(g)}
+    assert rt.check_guards(g, words) == []
+    # the first byte past the end is 0x24001DED: word 0x24001DEC, byte 1
+    assert 0x24001DED in [b for b, _, _ in g] and 0x24001DEC in words
+    words[0x24001DEC] = 0xDEADBEEF & ~0xFF00
+    assert rt.check_guards(g, words) == [
+        "row 0x24001234+3001: byte 0x24001DED past its end overwritten (0x00)"]
+    words[0x24001DEC] = rt.POISON
+    words[0x24001230] = 0x11ADBEEF      # byte before the start: 0x24001233 = byte 3
+    assert rt.check_guards(g, words) == [
+        "row 0x24001234+3001: byte 0x24001233 before its start overwritten (0x11)"]
+    # 0x24001DEC is the row's own last byte: not a guard byte, may differ
+    words[0x24001230] = rt.POISON
+    words[0x24001DEC] = 0xDEADBE00
+    assert rt.check_guards(g, words) == []
+
+
+def test_poison_plan_adds_guard_words():
+    p, g = rt.poison_plan([(0x24001001, 0x100)])
+    assert p == [0x24000FFC, 0x24001000, 0x24001100, 0x24001104]
+    p, g = rt.poison_plan([(0x24001000, 0x100)], [(0x24000000, 0x24002000)])
+    assert g == [] and p == [0x24001000, 0x240010FC]
+
+
+def test_alloc_ranges(tmp_path):
+    from elfbuild import write_elf
+    secs, syms, _ = ram_app()
+    p = write_elf(tmp_path / "app.elf", secs, syms)
+    al = rt.alloc_ranges(p)
+    assert al and all(e > s for s, e in al)
+    assert {(s.addr, s.addr + s.size) for s in dp.read_elf(p).sections
+            if s.flags & dp.SHF_ALLOC and s.size} == set(al)
 
 
 @pytest.mark.parametrize("name", ["sdram-no-bl", "sdram-stock-bl",
@@ -421,7 +557,7 @@ def test_dry_run_commands(monkeypatch, tmp_path, no_subprocess, capsys):
     n = len(rt.all_cases())
     nbl = sum(c.profile == "no-bl" for c in rt.all_cases())
     nst = n - nbl
-    assert (n, nbl, nst) == (22, 12, 10)
+    assert (n, nbl, nst) == (26, 14, 12)
     res = [rt.run_case(c, r, bl, False) for c in rt.all_cases()]
     assert [x.status for x in res] == ["DRY"] * n
     cli = [ln for ln in r.log if "STM32_Programmer_CLI" in ln]
@@ -445,7 +581,9 @@ def test_dry_run_commands(monkeypatch, tmp_path, no_subprocess, capsys):
             < ln.index("0x38800FF0")
         assert "0x58024800" in ln and "0x38800FF8 0x00000000" in ln
         assert "<RCC_AHB2ENR|0xE0000000>" in ln      # D2 SRAM1..3 clocks
-        assert "<each row's first, last (and middle) word>" in ln
+        assert "<each row's first, last and every 1 KiB word, and the guard words>" in ln
+    reads = [ln for ln in cli if "<each guard word>" in ln]
+    assert len(reads) == n and all("<RCC_AHB2ENR|0xE0000000>" in ln for ln in reads)
     # boot_info: no-bl armed with the opposite of what its stub writes;
     # stock-bl status 0, version left alone
     for c, ln in zip(rt.all_cases(), arm):
@@ -471,25 +609,82 @@ def test_dry_run_poison_commands(monkeypatch, tmp_path, no_subprocess):
 
     def arm_line(which, name):
         monkeypatch.setattr(rt, "ram_rows", lambda p: rows[which])
+        monkeypatch.setattr(rt, "alloc_ranges", lambda p: [])
         c = cases[name]
-        (tmp_path / c.packed).parent.mkdir(parents=True, exist_ok=True)
-        (tmp_path / c.packed).write_bytes(b"")
+        for f in (c.packed, c.app):
+            (tmp_path / f).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / f).write_bytes(b"")
         r = rt.Runner(dry=True)
         res = rt.run_case(c, r, rt.bootloader_hex(True), False)
         assert res.status == "DRY"
         reads = [ln for ln in r.log if "-r32" in ln and "0x580244E0" in ln]
-        return next(ln for ln in r.log if "-hardRst" in ln), reads[0]
+        return next(ln for ln in r.log if "-hardRst" in ln), reads[0], reads[-1]
 
-    ln, read = arm_line("d2", "regions-no-bl")
+    ln, read, dread = arm_line("d2", "regions-no-bl")
     for a in (0x30000000, 0x300003E8, 0x30046890, 0x30047FFC, 0x0000A000,
               0x0000D000, 0x0000FFFC):
         assert f"-w32 0x{a:08X} 0xDEADBEEF" in ln, hex(a)
-    assert ln.count("0xDEADBEEF") == 2 + 3 + 3      # per row: first, last, (middle)
+    # per row: the words of first, last and every 1 KiB; plus the guard words;
+    # plus the last word in ITCM written once more (it commits the first)
+    p, g = rt.poison_plan(rows["d2"])
+    assert ln.count("0xDEADBEEF") == len(p) + 1 and len(p) > 2 + 6 + 24
+    assert ln.count(f"-w32 0x{max(a for a in p if a < 0x10000):08X} 0xDEADBEEF") == 2
     assert "<RCC_AHB2ENR|0xE0000000>" in ln and "0x580244DC" in read
     assert "<each row" not in ln
-    ln, read = arm_line("axi", "ram-stock-bl")
+    # the read-back: the clocks, then every guard word
+    assert "<RCC_AHB2ENR|0xE0000000>" in dread
+    for a in rt.guard_words(g):
+        assert f"-r32 0x{a:08X} 4" in dread
+    ln, read, dread = arm_line("axi", "ram-stock-bl")
     assert "-w32 0x24000100 0xDEADBEEF" in ln and "-w32 0x200085D8 0xDEADBEEF" in ln
+    assert "-w32 0x240000FC 0xDEADBEEF" in ln           # the guard before the row
+    assert "-w32 0x24000140 0xDEADBEEF" in ln           # the guard after the row
     assert "0x580244DC" not in ln and "0x580244DC" not in read     # no D2 row
+    assert "0x580244DC" not in dread
+
+
+def _fake_run(monkeypatch, tmp_path, rows, alloc, words_for, name="ram-no-bl",
+              app=rt.APP_PASS, fail=0):
+    """run_case on a fake board: `words_for(guards)` is the read-back."""
+    monkeypatch.setattr(rt, "ROOT", tmp_path)
+    monkeypatch.setattr(rt, "pack_case", lambda *a: None)
+    monkeypatch.setattr(rt, "ram_rows", lambda p: rows)
+    monkeypatch.setattr(rt, "alloc_ranges", lambda p: alloc)
+    monkeypatch.setattr(rt.Runner, "prepare", lambda *a: None)
+    seen = {}
+
+    def run_and_read(self, prof, poison, guards):
+        seen["poison"], seen["guards"] = poison, guards
+        return rt.Diag(rt.BOOT_STATUS_INVALID, 0, rt.BOOT_VERSION_V6_1, fail, 0,
+                       app, words_for(guards))
+    monkeypatch.setattr(rt.Runner, "run_and_read", run_and_read)
+    c = next(c for c in rt.all_cases() if c.name == name)
+    return rt.run_case(c, rt.Runner(), None, False), seen
+
+
+def test_run_case_guard_overwritten_fails(monkeypatch, tmp_path):
+    rows = [(0x24001234, 3001)]
+    good = lambda g: {w: rt.POISON for w in rt.guard_words(g)}
+
+    def bad(g):
+        w = good(g)
+        w[0x24001DEC] = 0xDEAD00EF
+        return w
+    res, seen = _fake_run(monkeypatch, tmp_path, rows, [], good)
+    assert res.status == "PASS" and not any("overwritten" in x for x in res.lines)
+    assert 0x24001DEC in seen["poison"] and 0x24001230 in seen["poison"]
+    res, _ = _fake_run(monkeypatch, tmp_path, rows, [], bad)
+    assert res.status == "FAIL"
+    assert ("row 0x24001234+3001: byte 0x24001DED past its end "
+            "overwritten (0x00)") in res.lines
+    # a changed byte the app owns is not checked at all
+    res, seen = _fake_run(monkeypatch, tmp_path, rows, [(0x24001DE0, 0x24001E00)], bad)
+    assert res.status == "PASS" and 0x24001DED not in [b for b, _, _ in seen["guards"]]
+    # other expectations: only a note
+    res, _ = _fake_run(monkeypatch, tmp_path, rows, [], bad, "badcrc-no-bl",
+                       0, rt.FAIL_TABLE_CRC)
+    assert res.status == "PASS" and any(
+        x.startswith("note: row 0x24001234+3001: byte 0x24001DED") for x in res.lines)
 
 
 def test_clock_rmw_mask(monkeypatch):
