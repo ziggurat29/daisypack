@@ -1,6 +1,6 @@
 # Self-loading application images (daisypack)
 
-Status: **draft 0.6**, 2026-12-17. This is a living document for this repo
+Status: **draft 0.7**, 2026-12-20. This is a living document for this repo
 (`daisypack`, an interim name). It is revised as the implementation proves
 or disproves it. It covers the design and its reasons. The user-facing
 material is in `user-guide.md`, `stub-authoring.md` and `format.md`. The
@@ -10,21 +10,46 @@ Each claim is marked **[verified]** (checked in source or measured, with the
 provenance in section 12), **[decided]** (a design choice), or **[open]**
 (section 10).
 
-Pending for 0.7: section 13 proposes assembling the stub at pack time from
-a library of components, chosen by per-platform logic. It is under review
-and not yet implemented. Section 13.11 adds sources (for example an SD card)
-as a later extension of it. Section 13.12 records how the format could
+Section 13 covers assembling the stub at pack time from a library of
+components. That part is built (the stub is linked at pack time, and a
+platform bundle is the vended form); its status line says what is still
+proposed. Section 13.11 adds sources (for example an SD card) as a later
+extension of it. Section 13.12 records how the format could
 serve a resident loader that runs apps from a file system on board flash.
 
-Changes since 0.5:
-- This document is now platform- and project-neutral. The Daisy Seed
-  profiles, its bootloader and the libDaisy notes moved to
-  `src/stubs/daisy-seed/NOTES.md`. Notes about particular consumers left
-  the repo.
-- The stub head (a `B.N` over a magic and a header pointer) is added, and so
-  are `image_size` and `image_crc` (sections 5.2, 5.3; `format.md`).
+Changes since 0.6:
+- **Scope** (section 1): Cortex-M, ARMv7-M and later. Another architecture
+  would be a sibling project that reuses the design (13.13).
+- **The stub is linked at pack time** from a library of components (13).
+  A prebuilt stub ELF (`--stub`) remains the alternative. `unpack` rebuilds
+  the input ELF from a packed one (13.7a).
+- **Methods:** deflate is added, with a table-driven decoder. RAM rows may
+  load into SDRAM: a memory range can require a component that starts it.
+- **Hand-off** (13.6): profiles state what the launcher leaves and what the
+  app needs, and the interrupt policy (`restore` or `quiesce`). The report
+  says what each component leaves (4.4).
+- **A CPU check** reads `.ARM.attributes` from the library and the app (13.8).
+- **The release form is a platform bundle,** a `.dpb` file (13.8). It holds
+  the objects, the profiles and a manifest naming a default profile, and it
+  is found beside the tool.
+- **The short invocation** (4.4):
+  - `pack` is the default command;
+  - the output name and the app config are optional;
+  - with no profile named, the profile is the one that fits the ELF, or the
+    bundle default when several do;
+  - `--method` and `--verify` work without a config, and a profile may carry
+    its own `[defaults]`;
+  - a method must be one the tool encodes and the bundle decodes.
+- **Measured:** an unchanged libDaisy RAM app runs packed under both Daisy
+  profiles, with and without the bootloader (`NOTES.md` section 7, item 4).
 
 Earlier drafts:
+- **0.6:**
+  - this document became platform- and project-neutral: the Daisy Seed
+    profiles, its bootloader and the libDaisy notes moved to
+    `src/stubs/daisy-seed/NOTES.md`;
+  - the stub head (a `B.N` over a magic and a header pointer), and
+    `image_size` and `image_crc` (sections 5.2, 5.3; `format.md`).
 - **0.5:**
   - the stub is rebased rather than position-independent;
   - the app is never relocated;
@@ -340,11 +365,47 @@ Otherwise it is up to the app author to leave enough slack, and the dry run
 ### 4.4 Invocation and output
 
 ```
-daisypack pack IN.elf -c app.toml -o OUT.elf      # file names from the build system
+daisypack IN.elf                                  # pack; writes IN.packed.elf beside IN.elf
+daisypack IN.elf --method deflate --verify        # the same, choosing the method and row CRC checks
+daisypack IN.elf --profile NAME                   # name the profile instead of choosing it by fit
+daisypack pack IN.elf -c app.toml -o OUT.elf      # an app config for fine control; names from the build system
 daisypack pack IN.elf -c app.toml --dry-run       # layout only, nothing written
-daisypack info STUB.elf | OUT.elf                 # a stub's self-description, or a packed image's table
+daisypack info STUB.elf | OUT.elf | B.dpb         # a stub's self-description, a packed image's table, or a bundle
 daisypack unpack OUT.elf -o APP.elf               # the app ELF OUT.elf was packed from (13.7a)
+daisypack check-library LIB                       # statically check a component library or bundle
+daisypack bundle --stub-library L.a --profile-dir D --platform P --version V \
+                 --default-profile NAME -o B.dpb  # make a platform bundle (13.8)
 ```
+
+**The short form [decided 2026-12-20].** `pack` is the default command, so
+it can be left out. Without `-o`, the output is `<stem>.packed.elf` beside
+the input. Without `-c`, there is no app config: the tool's and the profile's
+defaults apply, and `--method` and `--verify` may set the two common choices.
+`-c` and `--profile` are exclusive.
+
+**Which profile [decided 2026-12-20].** Profiles are looked for in
+`--profile-dir` directories, `--bundle` bundles, `$DAISYPACK_PROFILES`,
+`$DAISYPACK_BUNDLES`, `<tool dir>/profiles`, and the `*.dpb` files beside the
+tool (sidecars; only when there is no `--bundle` and no `$DAISYPACK_BUNDLES`).
+- With `-c`, the config names the profile.
+- With `--profile`, that name is used.
+- With neither, the candidates are the profiles of the one bundle in effect.
+  The tool keeps those whose memory map holds every loadable section of the
+  ELF, judged by address only, not by size:
+  - one fits: it is used;
+  - several fit: the bundle's `default_profile` is used, if it is one of them;
+  - otherwise the pack stops and lists the candidates.
+
+  An app that runs entirely from RAM fits both a bootloader profile and a
+  no-bootloader one, so the default decides, and the report says so.
+
+**Which method [decided 2026-12-20].** A section's method comes from, in
+order: its `[sections."NAME"]` entry, `--method`, the app config's
+`[defaults]`, the profile's `[defaults]`, and the tool's fallback, lz4.
+In-place sections are never compressed. Zero-filled sections are chosen
+per section (`zero = true`). Every method the rows use must be one the tool
+can encode and the library or bundle can decode, or the pack stops before
+compressing anything.
 
 **Already-packed input [decided].** `pack` (and `--dry-run`) refuses an
 input that is already a daisypack output, naming the stub's address and, for
@@ -366,9 +427,12 @@ The report is in address order:
 
 ```
 region     0x90040000 .. 0x907FF000   (profile daisy-seed-stock-bl)
+profile    daisy-seed-stock-bl from .../profiles/daisy-seed-stock-bl.toml
+method     lz4 (app config)
 vector     0x90040000 .. 0x90040008   patched: app vector table, word 1 -> stub
-app XIP    0x90040000 .. 0x90040558   .isr_vector .text .data
-stub       0x90040558 .. 0x90040984   daisy-seed.a (1,068 B, 'daisy-seed-stock-bl:537e2d2b', ABI 1; decodes lz4, stored, xip, zero)
+app XIP    0x90040000 .. 0x900405AC   .isr_vector .text .data
+stub       0x900405B0 .. 0x900409DC   daisy-seed.a (1,068 B, 'daisy-seed-stock-bl:537e2d2b', ABI 1; decodes lz4, stored, xip, zero)
+  cpu      library v7E-M, app v7E-M: ok
   linked   daisy-seed.a: dispatch=generated decoders=used layout=packed
   comp     head             v1      36 B  always
   comp     core             v2     224 B  always
@@ -384,26 +448,40 @@ stub       0x90040558 .. 0x90040984   daisy-seed.a (1,068 B, 'daisy-seed-stock-b
   comp     dec_zero         v1      18 B  decoder for method 4 (zero), which the rows use
   comp     fill             v1      62 B  needed by dec_zero for dp_fill
   comp     (generated)              28 B  dispatch code made by the linker
+  leaves   head              MSP set to daisypack_stack_top, PRIMASK set (core restores it)
+  leaves   core              VTOR set to the app's vector table, MSP and PRIMASK as the app expects
+  leaves   ds_d2sram_clock   D2 SRAM1..3 clocks on
+  on fail  ds_fail_dfu       does not return: system reset into the stock bootloader's DFU
+  leaves   ds_cache_handoff  D-cache cleaned and off unless the launcher had it on, I-cache invalidated, CCR cache enables as the launcher left them
+  leaves   ds_bkp            backup SRAM bus clock on, PWR_CR1.DBP set
+  state    set for the app: vtor (core), msp (core)
+  state    differs from launcher: none
+  state    from launcher: fpu, d2sram-clocks (also ds_d2sram_clock), bkpsram-access (also ds_bkp)
+  needs    fpu: launcher
+  irq      restore: PRIMASK as the launcher left it; interrupt sources untouched
   entry    none; no hooks: bound to dp_decode's return 0
   bringup  d2sram_clock (ds_d2sram_clock 00500); bound to d2sram_clock (one hook)
   handoff  caches_handoff (ds_cache_handoff 99999); bound to caches_handoff (one hook)
   decoders 1 decode_stored (dec_stored), 2 decode_lz4 (dec_lz4), 4 decode_zero (dec_zero); generated: ...
   stack    core 16 + generated dispatch 0 (direct or tail calls) + deepest component 32 (ds_cache_handoff) + exception frame 32, rounded up to 8 = 80
 scratch    0x2001FFB0 .. 0x20020000   top of dtcm, 80 B: stack 80 B (no decoder work area)
-header     0x90040984 .. 0x90040A20   5 rows (1 verify-only)
-payload    0x90040A20 .. 0x90040A4E   .itcm_text -> 0x00000000 lz4 44 -> 46
-payload    0x90040A50 .. 0x90040DFD   .comp_table -> 0x24000000 lz4 8,192 -> 941
-payload    0x90040E00 .. 0x90041E00   .rand_table -> 0x30000000 stored 4,096 -> 4,096
+header     0x900409DC .. 0x90040A78   5 rows (1 verify-only)
+payload    0x90040A78 .. 0x90040AA6   .itcm_text -> 0x00000000 lz4 44 -> 46
+payload    0x90040AA8 .. 0x90040E55   .comp_table -> 0x24000000 lz4 8,192 -> 941
+payload    0x90040E58 .. 0x90041E58   .rand_table -> 0x30000000 stored 4,096 -> 4,096
 zero       0x24002000 .. 0x24003000   .zero_buf  4,096 B (stub zero-fills)
-end        0x90041E00   used 7,680 / 8,122,368   slack 8,114,688
-image      0x90040000 .. 0x90041E00   7,680 B  image_crc 0x5F627C7C  table_crc 0xD9AB721F  fill 0xFF 5 B
-host       entry 0x90040559 accepted; sp 0x20020000 accepted
-left to app .data  copy 0x90040518 -> 0x20000000  64 B   (VMA != LMA)
+end        0x90041E58   used 7,768 / 8,122,368   slack 8,114,600
+image      0x90040000 .. 0x90041E58   7,768 B  image_crc 0xCA1A4409  table_crc 0xC0FEB248  fill 0xFF 9 B
+host       entry 0x900405B1 accepted; sp 0x20020000 accepted
+left to app .data  copy 0x9004056C -> 0x20000000  64 B   (VMA != LMA)
 left to app .bss   nobits 0x20000040 .. 0x20000140  256 B   not zeroed by the stub
 ```
 
-(A real report, of the self-test app's `mixed` layout; the `decoders` line is
-shortened here. An app config with `[reserve]` ranges adds a `reserved` line
+(A real report, 2026-12-20, of the self-test app's `mixed` layout; the
+profile path and the `decoders` line are shortened here. With no profile
+named, the `profile` line adds why it was chosen, for example `(bundle
+default; also fits: daisy-seed-no-bl)`; the `method` line always says where
+the method came from. An app config with `[reserve]` ranges adds a `reserved` line
 for each, after `image`.) The app author can read off where our part ends, and
 place their own storage clear of it. The `image` line gives the image's size,
 both CRCs (section 5.3) and how many `0xFF` fill bytes it holds. The `comp`
@@ -867,7 +945,8 @@ profile.
 `dist/` looked before. The vended form is one zip per platform, holding the
 component objects as loose `.o` files, the profiles and a manifest; the
 `.a` stays a build output. `daisypack bundle` makes it, and `--bundle`,
-`$DAISYPACK_BUNDLES` and `<tool dir>/bundles` find it. Built; see 13.8.
+`$DAISYPACK_BUNDLES` and a sidecar `*.dpb` beside the tool find it (it was
+`<tool dir>/bundles`; changed 2026-12-20). Built; see 13.8.
 
 - **How it is published.** The bundle is built into `dist/` (gitignored) and
   attached to a GitHub release, once its stubs have been verified on
@@ -1484,8 +1563,65 @@ A platform is vended as one file, a **bundle**: a zip holding
 - `objects/*.o`: the component objects, loose;
 - `profiles/*.toml`;
 - `manifest.toml`: the platform's name and version, the tool interface
-  version it needs, the CPU its objects are built for, and the key `module`
-  (13.5), which this tool refuses.
+  version it needs, the CPU its objects are built for, the profile `pack`
+  uses by default, and the key `module` (13.5), which this tool refuses.
+
+**Refinements decided and built 2026-12-20.** Simple use drove them: a user
+drops the bundle next to `daisypack.py` and runs it on an ELF from anywhere.
+- **`.dpb`.** The bundle's extension is `.dpb`, a convention only (it is still
+  a zip, and nothing about it is secret). `bundle -o` insists on it; every
+  reader (`--bundle`, `--stub-library`, `info`, `check-library`) still tells a
+  bundle by its content (a directory, or `PK`), whatever the name.
+- **Sidecar.** With no `--bundle` and no `$DAISYPACK_BUNDLES`, the `*.dpb`
+  files directly beside `daisypack.py` are the bundles in effect. This
+  replaces the `<tool dir>/bundles` folder. Several sidecars are an error only
+  where the tool would have to choose (no profile named; or a name found in
+  more than one), and the message asks for `--bundle`.
+- **`pack` is the default command**, `-c` and `-o` are optional, and the
+  output is `NAME.packed.elf` beside the input. `--profile NAME` selects a
+  profile with no app config (exclusive with `-c`); with neither, the profile
+  is chosen from the one bundle in effect by what fits the ELF [decided and
+  built 2026-12-20]. A profile fits if row planning succeeds for it (every
+  loadable section inside a usable, available range; XIP sections inside the
+  output region): addresses only, no compression or linking, so a size
+  overflow is reported later by the normal pack path. One fit is used; several
+  use the manifest's `default_profile` if it is among them (the report names
+  the others), else the choice is an error asking for `--profile`; none is an
+  error giving each profile's reason. An all-RAM app fits both a bootloader
+  and a no-bootloader profile, so the default decides. `-c` and `--profile`
+  are used as named, with no search. The manifest is unchanged, so no bundle
+  needs rebuilding. With no app config the app's settings are empty.
+- **`default_profile`** (manifest key, optional, validated to name a profile
+  in the bundle). `bundle --default-profile NAME` sets it; it is required
+  when the profile directory has several profiles and implied when it has
+  one. `bundle_format` stays 1: the format had not shipped. A bundle without
+  the key still works, and is refused only when the default is needed.
+- **Defaults in the profile.** A profile may carry `[defaults]` (`method`,
+  `verify`), merged by `extends` per key. The order for a section's method is:
+  its own `[sections."X"]` entry, `--method`, the app's `[defaults]`, the
+  profile's `[defaults]`, the tool's `lz4`; `verify` likewise. `--method`
+  offers only methods the tool can encode (`stored`, `lz4`, `deflate`): `xip`
+  follows from the load address and `zero` from a per-section `zero = true`,
+  so neither is a method a user picks. The report's `method` line says where
+  the default came from. The Daisy Seed profiles say `method = "lz4"`
+  explicitly, which changes no output.
+- **Method check.** Before packing, every method the rows use (other than
+  `xip` and `zero`) must be one the stub can decode (the method ids of the
+  decoder components in the library or bundle linked, or the `methods` mask of
+  a prebuilt stub) and one the tool can encode. A miss is an error naming what
+  is decoded: `daisy-seed-1.dpb: decodes stored, lz4; deflate is not one of
+  them`. A decoder for a method id the tool cannot encode is only noted in
+  `info` and `check-library`, not an error.
+
+**Future idea: the encoder in the bundle.** A method has two halves. The
+decoder runs on the target and ships in the bundle as a component. The
+encoder runs on the host, is independent of the CPU, and lives in the tool
+(`COMPRESSORS`), so the tool must know a method before a bundle can offer it.
+A later option is to ship the matching encoder in the bundle beside its
+decoder, so a platform could add a method (for example lzma, for a larger
+part) without a new tool. That would reopen the question of code in the
+bundle, the Python platform module slot (13.5), and the trust it implies.
+Not planned now; to be revisited when digging into packing methods.
 
 The new tool version is vended separately from bundles. A board gets a new
 bundle, not a new tool, as long as its needs fit the existing keys (13.5).
@@ -1523,8 +1659,8 @@ profiles/NAME.toml
 Every object the manifest lists must exist, and an `objects/*.o` that the
 manifest does not list is an error, as is any other entry.
 
-**The manifest [built].** All keys are required, and unknown keys are
-errors:
+**The manifest [built].** All keys are required except `default_profile`,
+and unknown keys are errors:
 - `bundle_format = 1`: this layout.
 - `tool_interface = 1`: the interface the bundle needs. A tool refuses a
   higher number than its own, and the message names both.
@@ -1537,6 +1673,9 @@ errors:
 - `cpu`: the CPU of the objects, as `v7E-M`, `v7E-M+fp`, or `none` when no
   object carries build attributes. It is derived from the objects when the
   bundle is made, never typed, and the loader checks it against the objects.
+- `default_profile` (optional): the profile `pack` uses when no `-c` or
+  `--profile` names one and several profiles fit the ELF. It must be a profile
+  in the bundle.
 - `objects`: the list of `objects/NAME.o`, in the order of the original
   archive. The loader keeps that order. No dependence on it was found: the
   four option sets tried (default, `--stub-ld-order`, `--stub-table`, and all
@@ -1547,12 +1686,13 @@ errors:
 **Finding bundles [built].** A bundle's profiles are found like any profile.
 The search order, first match wins:
 1. `--profile-dir` directories;
-2. `--bundle PATH` (repeatable): a zip or a directory;
+2. `--bundle PATH` (repeatable): a bundle file or a directory;
 3. `$DAISYPACK_PROFILES` directories;
-4. `$DAISYPACK_BUNDLES`: each entry a bundle, or a directory of bundles;
+4. `$DAISYPACK_BUNDLES`: each entry a bundle, or a directory of `*.dpb`
+   files and bundle directories;
 5. `<tool dir>/profiles`;
-6. `<tool dir>/bundles`: each `*.zip`, and each sub-directory holding a
-   manifest.
+6. the sidecar bundles: each `*.dpb` directly in `<tool dir>`, only when no
+   `--bundle` is given and `$DAISYPACK_BUNDLES` is unset or empty.
 
 A bundle is opened when the search first reaches it. The report has a
 `profile` line saying where the profile came from: a file path, or the bundle
@@ -1566,7 +1706,8 @@ prebuilt `stub`. An explicit `--stub-library` or `--stub` overrides as
 before.
 
 **Making one [built].** `daisypack bundle --stub-library LIB.a
---profile-dir DIR --platform NAME --version V -o OUT.zip`:
+--profile-dir DIR --platform NAME --version V [--default-profile NAME] -o
+OUT.dpb`:
 - it loads the library and refuses it if `check-library` would fail
   (including objects built for a non-M profile);
 - every `*.toml` in the directory goes through the normal profile parser; one
@@ -1577,7 +1718,7 @@ before.
   (1980-01-01), permissions and creator. Two builds give the same bytes.
   Profiles are copied byte for byte;
 - the result is read back and its members CRC compared.
-Only `.zip` output is made.
+Only `.dpb` output is made.
 
 **The library CRC is form-independent [built].** The provenance record's
 key is now `library_members_crc32` (it was `library_crc32`, a CRC over the
@@ -1685,10 +1826,15 @@ The number of possible stubs grows quickly, so testing is per part:
    QSPI: see section 9 and the Daisy Seed `NOTES.md` section 8.
 7. **[done 2026-12-20]** The bundle form (13.8): a zip of loose objects,
    profiles and a manifest, one loader for `.a`, directory and zip, the
-   `bundle` command, bundle search (`--bundle`, `$DAISYPACK_BUNDLES`,
-   `<tool dir>/bundles`), the form-independent library CRC
+   `bundle` command, bundle search (`--bundle`, `$DAISYPACK_BUNDLES`, the
+   sidecar `*.dpb`), the form-independent library CRC
    (`library_members_crc32`) and the CPU check. The module slot is reserved
    and refused, not built (13.5); scope Cortex-M (section 1, 13.13).
+8. **[done 2026-12-20]** Simple use (13.8): the `.dpb` extension, the sidecar
+   bundle, `pack` as the default command with `NAME.packed.elf` as the
+   default output, `--profile` and the manifest's `default_profile`,
+   `--method` and `--verify` with `[defaults]` in a profile, and the check
+   that the stub decodes the method.
 
 Sources (13.11) come after all of these.
 

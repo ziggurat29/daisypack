@@ -1,12 +1,13 @@
 # daisypack image format
 
-Status: **outline**. The authoritative tables are in `self-loading-image.md`
-section 5.3, until this file takes them over when the format is frozen at
-ABI 1.
+Status: **partial**. Sections 1 and 4 are complete, and sections 2, 3 and 5
+now carry the field tables and the CRC convention as the packer writes them
+(format version 1). `self-loading-image.md` section 5.3 holds the reasons.
+Section 6 is still an outline.
 
 This file is for anything that reads a packed image without running its
-stub: a bootloader verifying the image, `daisypack info`, and the
-reference unpacker in `tests/host/`.
+stub: a bootloader verifying the image, `daisypack info` and `daisypack
+unpack`, and the host tests.
 
 ## 1. Finding the header: the stub head **[decided, 0.5]**
 
@@ -51,9 +52,10 @@ A reader validates the head by checking:
 It then checks the SLI header's own `magic` and `version`.
 
 A raw `.bin` carries no addresses. To turn word 1 into a file offset, a
-reader of one needs the region base: a bootloader knows it, and
-`daisypack info` takes `--base` or `--profile`. A reader of the output ELF
-needs neither.
+reader of one needs the region base: a bootloader knows it (the base is
+`0x90040000` for the stock-bootloader Daisy profile, `0x08000000` for the
+no-bootloader one). `daisypack info` reads ELFs only, and a reader of the
+output ELF needs neither, since the ELF has the addresses.
 
 Who uses this:
 - a bootloader that verifies the image before jumping;
@@ -64,7 +66,22 @@ The stub does not need any of them.
 
 ## 2. Header
 
-- The fields are in `self-loading-image.md` section 5.3 for now.
+Little-endian, naturally aligned, 36 bytes:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `magic` | u32 | `'SLI1'` |
+| `version` | u16 | format version, 1 |
+| `header_size` | u16 | bytes (36); readers skip any extra |
+| `app_vectors` | u32 | the app's vector table, for VTOR and the initial MSP |
+| `app_reset` | u32 | the app's original reset handler (Thumb bit set) |
+| `flags` | u32 | reserved, 0 |
+| `seg_count` | u16 | rows in the table |
+| `seg_size` | u16 | bytes per row (24) |
+| `image_size` | u32 | bytes from the region base to the end of the last payload |
+| `image_crc` | u32 | CRC-32 of the whole image |
+| `table_crc` | u32 | CRC-32 of the header and the table |
+
 - `image_size` and `image_crc` **[decided, 0.5]** cover the whole image from
   the region base, XIP parts and `0xFF` fill included.
 - To verify `image_crc`, read both CRC fields (`image_crc` and `table_crc`)
@@ -72,6 +89,23 @@ The stub does not need any of them.
   neither depends on the other.
 
 ## 3. Segment rows
+
+The table follows the header. Each row is 24 bytes:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `lma` | u32 | where the bytes must exist after loading |
+| `size` | u32 | bytes at `lma` once loaded |
+| `src` | u32 | absolute address of the stored payload (`lma` for in place) |
+| `src_size` | u32 | stored bytes |
+| `method` | u8 | see section 4 |
+| `flags` | u8 | bit 0: the stub checks `crc` after loading |
+| `reserved` | u16 | 0 |
+| `crc` | u32 | CRC-32 of the `size` bytes at `lma` after loading |
+
+In-place rows (method 0) appear only when a section asks for `verify`;
+otherwise in-place content has no row. Sections linked in place are never
+compressed.
 
 ## 4. Methods
 
@@ -85,7 +119,8 @@ The stub does not need any of them.
 
 ## 5. CRC
 
-- The polynomial and conventions are **[open]**.
+- CRC-32 is the standard reflected IEEE variant, as `zlib.crc32` computes it
+  (initial value and final XOR as in zlib; chaining works).
 
 ## 6. Versioning
 

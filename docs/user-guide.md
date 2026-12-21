@@ -1,8 +1,8 @@
 # daisypack user guide
 
-Status: **outline**. To be filled in as the tool takes shape. The design
-and its reasons are in `self-loading-image.md`; this guide covers only how
-to use the tool.
+This guide covers how to use the tool. The design and its reasons are in
+`self-loading-image.md`. The Daisy Seed specifics are in
+`src/stubs/daisy-seed/NOTES.md`.
 
 ## 1. What daisypack does
 
@@ -12,6 +12,43 @@ to use the tool.
 - Sections that are not packed stay where they were linked: XIP code,
   constants and assets.
 - Your app is never relocated, and needs no code changes.
+
+## 1a. Simplest use
+
+Put the platform's bundle, `daisy-seed-1.dpb`, in the same directory as
+`daisypack.py`, then pack your linked ELF from anywhere:
+
+```
+python daisypack.py app.elf
+```
+
+That writes `app.packed.elf` beside `app.elf`, using the method the profile
+names (lz4) and no app config. The profile is chosen from the ELF: of the
+bundle's profiles, the ones whose memory the app's sections fit (by address
+only, not size). If only one fits, that one is used; if several do, the
+bundle's default (`daisy-seed-stock-bl`) is used when it is among them. The
+report says which and why, for example
+`(the only profile that fits this ELF)` or
+`(bundle default; also fits: daisy-seed-no-bl)`. An app that runs entirely
+from RAM fits both a bootloader profile and a no-bootloader profile, so the
+default decides; use `--profile` to choose the other. If none fits, or several
+fit and the default is not one of them, the error says so and asks for
+`--profile` or `-c`. Flash or debug `app.packed.elf` instead of `app.elf`.
+Adjust it only as needed:
+
+- `-o OUT.elf`: another output name.
+- `--method deflate` (or `stored`, `lz4`): another storage method for the
+  sections that load into RAM; `--verify` makes the stub check each row's CRC
+  after loading.
+- `--profile daisy-seed-no-bl`: another profile, for example a board with no
+  bootloader.
+- `-c app.toml`: an app config, for fine control (section 4). It names its own
+  profile, so it cannot be combined with `--profile`.
+- `--dry-run`: print the layout and write nothing.
+
+`pack` is the default command, so `python daisypack.py --dry-run app.elf` also
+works; the other commands (`info`, `unpack`, `check-library`, `bundle`) are
+named as usual.
 
 ## 2. What you get
 
@@ -25,44 +62,102 @@ to use the tool.
 
 - The linker decides where things run, and daisypack decides how they are
   stored.
-- Give a section a RAM load address to have it loaded at boot. There are
-  examples for selecting by object file, by section name, and by attribute.
-- The libDaisy `BOOT_SRAM` script works unmodified: it loads the whole app.
+- Give a section a RAM load address to have it loaded at boot. Sections
+  linked to run in place in QSPI (or internal flash) stay there.
+- The libDaisy `BOOT_SRAM` script works unmodified: it loads the whole app,
+  so the image runs entirely from RAM.
 - Initialised data or code linked straight into RAM (`> RAM AT> RAM`) needs
   no copy loop in `startup.s`: the stub puts it there. Always write the
   `AT>`; GNU ld otherwise may give the section a flash LMA.
 - Extra `NOBITS` sections are not zeroed unless you opt in with
-  `zero = true`. Reading the report's "left to app" lines.
+  `zero = true` (section 4). The report's `left to app` lines list what the
+  stub leaves to your startup code: a `.data` copy whose VMA differs from its
+  LMA, and the `.bss` ranges it did not zero:
+
+  ```
+  left to app .data  copy 0x240034F4 -> 0x20000000  64 B   (VMA != LMA)
+  left to app .bss   nobits 0x20000040 .. 0x20000140  256 B   not zeroed by the stub
+  ```
 
 ## 4. The app config
 
-- `profile`
+An app config is optional (section 1a); most apps need none. It is a TOML
+file, given with `-c`. Its keys:
+
+- `profile` (required): the profile to use.
 - `[defaults]`: `method` and `verify`.
 - `[sections."<name>"]`: per-section overrides (`method`, `verify`,
-  `zero`).
-- `[app]`: `vectors`.
-- `[reserve]`: non-volatile ranges your app writes itself, which the packer
-  must keep clear.
+  `zero`). `zero = true` zero-fills a `NOBITS` section at load, and cannot be
+  combined with `method`.
+- `[app]`: `vectors`, the symbol of the app's vector table (the profile has a
+  default).
+- `[reserve.<name>]`: non-volatile ranges (`start`, `size`) your app writes
+  itself, which the image must keep clear.
+- `[region]` and `[memory.<name>]`: `limit`, to narrow the profile's output
+  region or a memory range. An app config can only narrow.
+- `[stub]`: `add`, `remove`, `needs`, `irq` and `[stub.params]`, as in
+  section 5.
+
+Example, from the self-test app behind the stock bootloader (code runs in
+place in QSPI; the rest is loaded):
+
+```
+profile = "daisy-seed-stock-bl"
+
+[defaults]
+method = "lz4"
+
+[sections.".text"]       # in place: a verify-only row
+verify = true
+
+[sections.".rand_table"]
+method = "stored"        # incompressible: LZ4 would only expand it
+
+[sections.".zero_buf"]
+zero = true              # NOBITS, opted into zero-fill
+```
 
 ## 5. Running it
 
-- `daisypack pack IN.elf -c app.toml -o OUT.elf`
-- `--dry-run` and `--map`: reading the layout report, and leaving slack.
+- `daisypack pack IN.elf [-c app.toml | --profile NAME] [-o OUT.elf]`. `-o`
+  defaults to the input's name with `.packed.elf` (`app.elf` gives
+  `app.packed.elf`, beside it). `-c` and `--profile` are both optional and
+  exclusive; with neither, the profile is chosen from the one bundle in
+  effect by what fits the ELF (sections 1a and 5a).
+- `--method NAME` and `--verify`: the default storage method (`stored`, `lz4`
+  or `deflate`) and whether rows are CRC-checked after loading. For a
+  section's method the order is: the app config's `[sections."X"]` entry,
+  `--method`, the app config's `[defaults]`, the profile's `[defaults]`, and
+  last the tool's own default, `lz4`. `verify` goes the same way (`--verify`
+  sets it true). `xip` and `zero` are not methods you pick: a section is
+  in place because of its load address, and zero-filled by `zero = true`. The
+  report's `method` line gives the default and where it came from: `(--method)`,
+  `(app config)`, `(profile NAME)` or `(tool default)`, for example
+  `method     lz4 (profile daisy-seed-stock-bl)`.
+- **The stub must be able to decode the method.** Before packing, the packer
+  checks every method the rows use against the methods the library or bundle
+  being linked can decode (and the tool must be able to encode it). A method
+  the bundle lacks is refused up front: `daisy-seed-1.dpb: decodes stored,
+  lz4; deflate is not one of them`. `daisypack info BUNDLE` and `daisypack
+  check-library` list what a library decodes; with `--stub`, the prebuilt
+  stub's own list is used.
+- `--dry-run` prints the layout report and writes nothing. `--map FILE`
+  writes the same report to a file. See below.
 - **The stub is linked at pack time, by default.** A profile names a component
   library with `stub_library` (relative to the profile; `daisy-seed.a` for
   the Daisy profiles) and lists the stub's `components`. The packer links
   only what the profile and the image need, and the decoders only for the
-  methods the rows use. In this repository the library is built to
-  `build/stubs/daisy-seed/daisy-seed.a` (see the stub README), so pass
-  `--stub-library` there; with a bundle (section 5a) the profile finds its
-  library in the bundle and nothing needs passing. The report lists every component, its version and size, and
-  why it is in (named by the profile, added, required, needed for a symbol,
-  the default of an alternatives group, or the decoder of a method the rows
-  use), the hook order of each phase, and the parameters. The output ELF
-  carries the same in a non-loaded section, `.daisypack.stub`, which `info`
-  prints.
+  methods the rows use. With a bundle (section 5a) the profile finds its
+  library in the bundle and nothing needs passing. In this repository the
+  library is built to `build/stubs/daisy-seed/daisy-seed.a` (see the stub
+  README), so pass `--stub-library` there, or build a bundle. The report lists
+  every component, its version and size, and why it is in (named by the
+  profile, added, required, needed for a symbol, the default of an
+  alternatives group, or the decoder of a method the rows use), the hook order
+  of each phase, and the parameters. The output ELF carries the same in a
+  non-loaded section, `.daisypack.stub`, which `info` prints.
 - `--stub-library LIB`: link the stub from this library (an `.a`, a bundle
-  zip or a bundle directory) instead of the profile's `stub_library`.
+  file or a bundle directory) instead of the profile's `stub_library`.
   - `--stub-add COMP`, `--stub-remove COMP`: change the profile's list (also
     `[stub] add = [...]`, `remove = [...]` in the app config).
   - Hand-off state: the profile's `[handoff]` table has `launcher_leaves` and
@@ -139,55 +234,166 @@ to use the tool.
   `.row.1`, `.zero.2`), VMA = LMA, the vectors symbol only, and `e_entry` set
   to the app's reset handler. It says what it could not restore, and warns
   that a repack may differ (a config that names sections will not match).
-- `daisypack info`: what is in a stub, or in a packed image (and, if its
-  stub was linked from a library, the stub's record). For a packed image it
-  also says whether `unpack` is exact (provenance present) or best effort
-  only.
+- `daisypack info FILE`: what is in a stub, a packed image or a bundle. For a
+  packed image (and, if its stub was linked from a library, the stub's
+  record) it also says whether `unpack` is exact (provenance present) or best
+  effort only.
 - `daisypack check-library LIB`: check a component library for clashes (for
   stub authors; see `src/stubs/common/README.md`). `LIB` is an `.a`, a bundle
-  directory or a bundle zip.
-- Wiring it into a make build.
+  directory or a bundle file.
+
+**Reading the layout report.** This is a trimmed `--dry-run` of an all-RAM app
+(the component lines and most of the hand-off lines are left out, marked
+`...`):
+
+```
+region     0x90040000 .. 0x907FF000   (profile daisy-seed-stock-bl)
+profile    daisy-seed-stock-bl from dist\daisy-seed-1.dpb (profiles/daisy-seed-stock-bl.toml) (bundle default; also fits: daisy-seed-no-bl)
+method     lz4 (profile daisy-seed-stock-bl)
+vector    0x90040000 .. 0x90040008   synthesised: sp 0x20020000 (scratch top), entry stub
+stub       0x90040008 .. 0x900403BC   daisy-seed.a (948 B, 'daisy-seed-stock-bl:93697b01', ABI 1; decodes lz4, xip)
+  cpu      library v7E-M, app v7E-M: ok
+  ...
+  needs    fpu: launcher
+  irq      restore: PRIMASK as the launcher left it; interrupt sources untouched
+  ...
+scratch    0x2001FFB0 .. 0x20020000   top of dtcm, 80 B: stack 80 B (no decoder work area)
+header     0x900403BC .. 0x900403F8   1 row
+payload    0x900403F8 .. 0x90041A58   .isr_vector .text .comp_table .rand_table .data -> 0x24000000 lz4 13,620 -> 5,728
+end        0x90041A58   used 6,744 / 8,122,368   slack 8,115,624
+image      0x90040000 .. 0x90041A58   6,744 B  image_crc 0xCB43AEFD  table_crc 0xDAA441DA  fill 0xFF 0 B
+host       entry 0x90040009 accepted; sp 0x20020000 accepted
+left to app .data  copy 0x240034F4 -> 0x20000000  64 B   (VMA != LMA)
+left to app .bss   nobits 0x20000040 .. 0x20000140  256 B   not zeroed by the stub
+```
+
+- `region`, `profile`, `method`: the output region, which profile and from
+  where, and the default method and its source.
+- `vector`: how the entry vector is made. With no app content at the region
+  base it is synthesised (initial SP and the stub entry); when the app has its
+  own vector table there (code that runs in place), it is patched so word 1
+  points at the stub (`patched: app vector table, word 1 -> stub`).
+- `app XIP`: ranges that stay in place (only when there are some).
+- `stub`, `comp`, `leaves`, `state`, `needs`, `irq`: the stub and its
+  components, what each leaves set for the app, and the hand-off state check.
+- `header`, `payload`, `zero`: the table and one line per row (compressed
+  size after the arrow); `zero` lines are stub zero-fills.
+- `end`, `image`: how much of the region the image uses, and its CRCs.
+  `slack` is what is left of the region.
+- `host`: the profile's acceptance rules, applied to the entry and SP.
+- `left to app`: what the stub did not do (above).
 
 ## 5a. Bundles
 
-A bundle is one zip for one platform. It holds the stub component objects
-(`objects/*.o`), the platform's profiles (`profiles/*.toml`) and a
-`manifest.toml`. With a bundle you need no other file beside `daisypack.py`.
+A bundle is one file for one platform, conventionally named `*.dpb` (the
+extension is only a convention: the file is a zip, and the tool recognises a
+bundle by its content, whatever it is called; `bundle -o` insists on `.dpb`).
+It holds the stub component objects (`objects/*.o`), the platform's profiles
+(`profiles/*.toml`) and a `manifest.toml`. With a bundle you need no other
+file beside `daisypack.py`.
 
 **Using one.** Any of these makes the bundle's profiles available, and a
 profile from a bundle links that bundle's library:
+- the *sidecar*: a `*.dpb` file in the same directory as `daisypack.py`. This
+  is the usual way: deploy `daisypack.py` somewhere on your path, drop the
+  bundle beside it, and run it from anywhere;
 - `--bundle PATH` on `pack` (repeatable);
 - the environment variable `DAISYPACK_BUNDLES`, a list of bundle paths (or
-  directories of bundles) separated by `;` on Windows and `:` elsewhere;
-- put the zip in a `bundles/` directory beside `daisypack.py`.
+  directories of `*.dpb` files) separated by `;` on Windows and `:`
+  elsewhere.
+
+The sidecar is used only when no `--bundle` is given and `DAISYPACK_BUNDLES`
+is unset or empty. If there are several sidecars, that is an error whenever
+the tool needs to choose among them: when nothing names a profile (there is
+then no single default), or when the named profile is in more than one. The
+message lists them and asks for `--bundle`. A profile name found in only one
+of them is fine.
 
 ```
-daisypack pack app.elf -c app.toml -o out.elf --bundle daisy-seed-0.1.zip
+daisypack pack app.elf --bundle daisy-seed-1.dpb
 ```
 
 Profiles are looked up in this order, and the first match wins:
-`--profile-dir`, `--bundle`, `$DAISYPACK_PROFILES`, `$DAISYPACK_BUNDLES`,
-`profiles/` beside the tool, `bundles/` beside the tool. The report's
-`profile` line says which file, or which bundle and member, was used. A
-profile in a bundle that `extends` another looks in its own bundle first.
-`--stub-library` (an `.a`, a bundle zip or a bundle directory) still
-overrides the profile's library.
+`--profile-dir` (repeatable), `--bundle`, the directories in
+`$DAISYPACK_PROFILES`, `$DAISYPACK_BUNDLES`, `profiles/` beside the tool, and
+the sidecar bundles. The report's `profile` line says which file, or which
+bundle and member, was used. A profile in a bundle that `extends` another
+looks in its own bundle first. `--stub-library` (an `.a`, a bundle file or a
+bundle directory) still overrides the profile's library.
+
+**Which profile.** With `-c APP.toml`, the config's `profile`. With
+`--profile NAME`, that profile, searched as above (a name ending in `.toml` is
+a file, relative to the current directory). Both are used as named, with no
+search. With neither, the profile comes from the one bundle in effect (the one
+`--bundle`, else the one in `DAISYPACK_BUNDLES`, else the sidecar; with none or
+several bundles there is no choice to make, and the error says so). `pack`
+tries each profile in that bundle against the ELF: a profile fits when every
+loadable section is inside one of its usable memory ranges, and XIP sections
+are inside its output region. Only addresses count; size is checked later, as
+in any pack.
+
+- One profile fits: it is used, and the report line ends
+  `(the only profile that fits this ELF)` (`the only profile in the bundle`
+  when the bundle has just one).
+- Several fit, and the bundle's `default_profile` is among them: the default is
+  used, and the line ends `(bundle default; also fits: a, b)`. An app that runs
+  entirely from RAM fits both a bootloader profile and a no-bootloader profile,
+  so the default decides; use `--profile` to choose.
+- Several fit and the default is not among them, or the bundle names no
+  default: an error listing the fitting profiles, asking for `--profile`.
+- None fit: an error giving, for each profile, why it does not fit, and
+  suggesting `-c` or `--profile`.
+
+`default_profile` is the manifest key naming the profile used when several fit.
+A bundle made before the key existed works as before when one profile fits, but
+names no default.
+
+**Method and verify defaults.** A profile may have a `[defaults]` table with
+`method` and `verify`, as an app config does (the Daisy Seed profiles say
+`method = "lz4"`). A profile that `extends` another overrides it key by key.
+The order, from strongest, is in section 5: the section's own entry,
+`--method` / `--verify`, the app config's `[defaults]`, the profile's, the
+tool's. What limits the methods an app may use is what the bundle's decoders
+can do (the check in section 5).
 
 **Looking at one.** `daisypack info BUNDLE` prints the platform, version,
-the tool interface it needs, the CPU, the object count, the members CRC and
-the profiles. `daisypack check-library BUNDLE` checks the library.
+the tool interface it needs, the CPU, the object count, the members CRC, the
+methods its decoders handle, the profiles and the default profile:
+
+```
+bundle     dist\daisy-seed-1.dpb (zip)
+platform   daisy-seed
+version    1
+format     bundle_format 1, tool_interface 1
+library    daisy-seed.a
+cpu        v7E-M
+objects    26
+members    crc32 0x10CC83BF
+methods    decodes stored, lz4, deflate
+profiles   2: daisy-seed-no-bl, daisy-seed-stock-bl
+default    profile daisy-seed-stock-bl
+check      library OK
+```
+
+`daisypack check-library BUNDLE` checks the library and lists the methods it
+decodes. A decoder for a method this tool cannot encode is listed as
+`method N (this tool cannot encode it)`; it is not an error.
 
 **Making one** (for stub authors). Build the library, then:
 
 ```
 daisypack bundle --stub-library build/stubs/daisy-seed/daisy-seed.a \
     --profile-dir src/stubs/daisy-seed/profiles \
-    --platform daisy-seed --version 0.1 -o daisy-seed-0.1.zip
+    --platform daisy-seed --version 1 --default-profile daisy-seed-stock-bl \
+    -o dist/daisy-seed-1.dpb
 ```
 
-It refuses a library that fails `check-library`, a profile that does not
+`--default-profile NAME` is the manifest's `default_profile`. It must name a
+profile in the directory, and it is required when the directory has more than
+one (with exactly one, that one is the default). `-o` must end in `.dpb`. It
+refuses a library that fails `check-library`, a profile that does not
 parse or names another library or a prebuilt stub, and objects that are not
-all Cortex-M. The zip is the same bytes every time you run it. The CPU is
+all Cortex-M. The file is the same bytes every time you run it. The CPU is
 read from the objects, not typed.
 
 **The `cpu` line.** When the stub is linked, the report has a line such as
@@ -201,15 +407,47 @@ is skipped. The stub record in the output holds `cpu=` too.
 
 ## 6. Flashing and debugging the output
 
-- The output ELF is both what you flash and what you debug with.
-- `objcopy`, openocd, STM32CubeProgrammer and `dfupack.py` all take it.
+- The output ELF is both what you debug with and the source of what you
+  flash. Debuggers and programmers that read ELF (openocd, STM32CubeProgrammer)
+  take it as it is.
+- To flash with a tool that wants a raw file, convert it with
+  `arm-none-eabi-objcopy` (from an installed Arm GNU toolchain, or from a
+  toolchain container):
+  - `arm-none-eabi-objcopy -O binary app.packed.elf app.bin`
+  - `arm-none-eabi-objcopy -O ihex app.packed.elf app.hex`
+- The `.bin` starts at the lowest loadable address, which is the output
+  region base: `0x90040000` for `daisy-seed-stock-bl` (flash it to QSPI at
+  that address, for example with the stock bootloader's DFU), `0x08000000` for
+  `daisy-seed-no-bl` (internal flash). The `.hex` carries the addresses.
+  Only loadable sections go in; the `.daisypack.*` records do not.
+- **Packing for `daisy-seed-no-bl` and flashing it to internal flash erases
+  the stock Daisy bootloader**, which lives there. Getting it back means
+  reflashing the bootloader.
+- `tools/dfupack.py` (a development helper in this repository) writes a DfuSe
+  `.dfu` file from an ELF, one element per contiguous region.
 
 ## 7. Choosing a profile
 
-- `daisy-seed-stock-bl`: under the stock Daisy bootloader, in QSPI.
-- `daisy-seed-no-bl`: no bootloader, in internal flash.
-- What a profile can and cannot do, and why a mismatch is a pack-time
-  error.
+- `daisy-seed-stock-bl`: under the stock Daisy bootloader. The image is in
+  QSPI at `0x90040000` (the bootloader's application slot) and the stub runs
+  first, when the bootloader jumps to the image.
+- `daisy-seed-no-bl`: no bootloader. The image is in internal flash at
+  `0x08000000`, with a region limit of `0x08020000` (128 KiB, the whole
+  flash), and the stub is the first thing the chip runs. QSPI is not mapped,
+  so no section may live there: a build with sections in QSPI fits only
+  `daisy-seed-stock-bl`, and `daisy-seed-no-bl` refuses it with `section
+  .isr_vector: load range ... is in qspi, which is unavailable in profile
+  daisy-seed-no-bl`. The stub also writes libDaisy's `boot_info` and enables
+  the FPU, as the bootloader would have.
+- An all-RAM app (for example a libDaisy `BOOT_SRAM` build) fits both
+  profiles. Packed with `daisy-seed-no-bl`, it runs from internal flash with
+  no bootloader (measured on hardware, `NOTES.md` section 7.4). Packed with
+  `daisy-seed-stock-bl`, it runs behind the bootloader. This works because
+  the code and data run from RAM; an app that also runs code or reads assets
+  from QSPI needs a profile with QSPI, and the pack says so.
+- The image must fit the profile's region. Internal flash is much smaller
+  than QSPI, so a large app may pack for one profile and not the other; the
+  error is `image end ... exceeds region limit ... by N B`.
 - **Memory ranges.** Each `[memory.NAME]` of a profile has `kind` (`ram` or
   `nv`), `start`, `size`, and optionally `limit` (usable only up to there),
   `available = false` with a `why` (the packer refuses to place anything
@@ -224,10 +462,77 @@ is skipped. The stub record in the output holds `cpu=` too.
   `ds_sdram_16mx32`, which starts the FMC and the board's SDRAM before the
   load. Such a component is board-specific (named for the class of chip it
   drives); a board with another chip names its own.
+- Both Daisy profiles keep backup SRAM (libDaisy's `boot_info`) and the D3
+  SRAM (debugger scratch) unavailable for rows. The stock-bl profile also
+  marks internal flash unavailable (the bootloader occupies it).
+- To write a profile for another board or host, see `stub-authoring.md`.
 
 ## 8. Notes for libDaisy apps
 
-To be moved here from design section 8: the QSPI reinit, writing QSPI, the
-recovery path, and `boot_info`.
+The details are in `src/stubs/daisy-seed/NOTES.md`, section 7. In short:
+
+- When the app's vector table is not in QSPI, libDaisy initialises QSPI again
+  in `DaisySeed::Init()`. Nothing may run or read in place from QSPI while
+  that happens.
+- Writing QSPI (settings, banks) leaves memory-mapped mode. The write path,
+  and any interrupt handler that can run meanwhile, must be in RAM. Declare
+  the written range in `[reserve]`.
+- `ResetToBootloader` is what the `daisy-seed-stock-bl` failure hook does:
+  it sets `boot_info.status` and resets, so the bootloader stays in DFU.
+- libDaisy reads `boot_info.version` to decide whether a bootloader ran
+  before it. `daisy-seed-no-bl` writes it, so libDaisy sets up the clocks
+  and peripherals itself.
+- These are not checked by the tool.
 
 ## 9. Errors and what they mean
+
+Each error is one line, `daisypack: error: ...`, and nothing is written. The
+text below is abbreviated; `...` marks the parts that vary.
+
+- `-c and --profile are exclusive: the app config names the profile`: give
+  one.
+- `no profile named: ...`: neither `-c` nor `--profile` was given and there
+  is no single bundle to choose from (none beside `daisypack.py`, or several
+  with no one default). Pass `--bundle`, `--profile` or `-c`.
+- `profile 'X' not found; searched: ...`: the name is in none of the places
+  of section 5a. The message lists them.
+- `no profile in BUNDLE fits ELF`: the ELF's load addresses fit no profile.
+  Each profile's reason follows. Name one with `--profile` or `-c`.
+- `several profiles in BUNDLE fit ELF (a, b) and ...; pass --profile NAME to
+  choose`: the bundle's default is not among them, or it names none.
+- `section S: load range ... is in R, which is unavailable in profile P: ...`
+  and `... not inside any usable range of profile P`: the section's address
+  is in a memory range the profile does not offer (for example QSPI under
+  `daisy-seed-no-bl`) or in none.
+- `image end ... exceeds region limit ... by N B`: the image does not fit the
+  profile's region. Compress more (`--method deflate`), or choose another
+  profile.
+- `reserve 'R' ... intersects the image ...`: the image runs into a range
+  you reserved.
+- `host rules: ...`: the app's reset entry or initial SP is outside what the
+  profile's host accepts.
+- `stub scratch ... overlaps row ...` and `... overlaps NOBITS section ...`:
+  the stub's stack would overwrite something the app loads or needs to
+  survive. Move the section in your linker script.
+- `LIB: decodes stored, lz4; deflate is not one of them`: the stub library
+  cannot decode a method the rows use. Use another method, or a library that
+  has the decoder.
+- `the app needs hand-off state 'fpu', but the launcher does not leave it set
+  and no component of the stub provides it`: add a component that sets it,
+  or set `[stub] needs` in the app config.
+- `this stub has no hand-off cache maintenance ...`: the stub lacks
+  `ds_cache_handoff` (or its equivalent); the app could run from stale cache
+  lines. Fix the component list. `--unsafe-no-cache-maintenance` is only for
+  negative-control tests.
+- `stub component X ... not in LIB`, `... removed, but ...`, `... several
+  providers ...`: a component name is wrong, or a removal or choice leaves a
+  symbol undefined or ambiguous. `daisypack check-library LIB` shows the
+  library.
+- `--stub and --stub-library are exclusive`, `--stub X: not found`.
+- `IN.elf is already daisypacked ...`: pack the original, or `unpack` it.
+- `not a daisypacked image ...`: from `unpack` or `info` on a file with no
+  stub (an app packed with nothing to load is the app itself).
+- `... packed image fails its checks, so it cannot be unpacked faithfully`:
+  a row, table or image CRC does not match.
+- `TOML syntax error`, `unknown key 'K'`, `... widens the profile's ...; app
+  configs may only narrow`: the app config or profile is malformed.

@@ -32,6 +32,11 @@ needs = ["fpu"]
 # may set `[stub] irq = "quiesce"` to have them stopped.
 irq = "restore"
 
+# Storage method for RAM sections when --method and the app config say none
+# (daisy-seed-no-bl inherits it); `verify = true` is the other key.
+[defaults]
+method = "lz4"
+
 [memory.itcm]
 kind = "ram"
 start = 0x00000000

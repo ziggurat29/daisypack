@@ -379,9 +379,10 @@ def test_cli_exit_codes(tmp_path):
     assert "region     0x90040000" in r.stdout
     assert mp.read_text(encoding="utf-8") == r.stdout
 
-    r = run_cli(*base)  # real run without -o
+    r = run_cli(*base)  # real run without -o: the output is a.packed.elf
     assert r.returncode == 1
-    assert "-o OUT.elf is required" in r.stderr
+    assert "-o OUT.elf is required" not in r.stderr
+    assert not (tmp_path / "a.packed.elf").exists()
 
     r = run_cli(*base, "-o", str(tmp_path / "out.elf"))
     assert r.returncode == 1

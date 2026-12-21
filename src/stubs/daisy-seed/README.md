@@ -5,11 +5,13 @@ A set of components (`components/*.c`, plus the generic ones in
 `build/stubs/daisy-seed/daisy-seed.a`. **The archive is what ships: the packer
 links the stub from it at pack time** (the profiles name it with
 `stub_library`; in this repo pass `--stub-library
-build/stubs/daisy-seed/daisy-seed.a`). To vend the platform, make a bundle (a zip of the objects, the profiles and
-a manifest) from the archive and `profiles/`: `daisypack bundle
+build/stubs/daisy-seed/daisy-seed.a`). To vend the platform, make a bundle
+(a `.dpb`: a zip of the objects, the profiles and a manifest) from the
+archive and `profiles/`: `daisypack bundle
 --stub-library build/stubs/daisy-seed/daisy-seed.a --profile-dir
-src/stubs/daisy-seed/profiles --platform daisy-seed --version V -o
-daisy-seed-V.zip` (user guide, section 5a). The variants below are the same
+src/stubs/daisy-seed/profiles --platform daisy-seed --version 1
+--default-profile daisy-seed-stock-bl -o dist/daisy-seed-1.dpb` (user guide,
+section 5a). The variants below are the same
 component lists linked with `ld` (`Makefile`, and `NOTES.md` section 9): the
 reference the packer's linker is tested against, the stubs the hardware
 experiments use, and the override (`pack --stub`). From the repo root, in the
@@ -69,4 +71,6 @@ libDaisy's `boot_info` is at `0x38800000` (`NOTES.md`, section 7).
   parameters: a board with another LED has its own fail component.
 
 Deferred until needed and tested on hardware: a split profile (stub in
-flash, payloads in QSPI) and the SDRAM variants (see `NOTES.md`, section 5).
+flash, payloads in QSPI; see `NOTES.md`, section 5). SDRAM destinations are
+built: the component `ds_sdram_16mx32` is linked when a row loads into SDRAM
+(`NOTES.md`, section 10).

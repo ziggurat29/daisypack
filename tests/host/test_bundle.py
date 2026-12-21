@@ -45,18 +45,21 @@ def profile_body(desc="plat a", lib="plat.a", extra=""):
             '[region]\nstart = 0x90040000\nlimit = 0x90100000\n' + extra)
 
 
-def synth(tmp_path, attrs=V7EM, members=None, profiles=None, out="plat.zip",
-          sub="src"):
-    """A bundle zip of a synthetic library; returns its path."""
+def synth(tmp_path, attrs=V7EM, members=None, profiles=None, out="plat.dpb",
+          sub="src", default=None):
+    """A bundle (.dpb) of a synthetic library; returns its path. The default
+    profile is `default`, else the first profile by name."""
     d = tmp_path / sub
     (d / "profs").mkdir(parents=True, exist_ok=True)
     (d / "plat.a").write_bytes(archive(
         members if members is not None else basic_library(attrs=attrs)))
-    for n, body in (profiles or {"plat-a": profile_body()}).items():
+    profiles = profiles or {"plat-a": profile_body()}
+    for n, body in profiles.items():
         (d / "profs" / f"{n}.toml").write_bytes(body.encode("utf-8"))
     z = tmp_path / out
     rc = cli(["bundle", "--stub-library", str(d / "plat.a"), "--profile-dir",
                   str(d / "profs"), "--platform", "plat", "--version", "1.0",
+                  "--default-profile", default or sorted(profiles)[0],
                   "-o", str(z)])
     assert rc == 0
     return z
@@ -139,9 +142,10 @@ def test_the_library_is_named_as_the_manifest_says(tmp_path):
 def test_daisy_library_in_three_forms(tmp_path):
     need_daisy()
     prof = ROOT / "src" / "stubs" / "daisy-seed" / "profiles"
-    z = tmp_path / "ds.zip"
+    z = tmp_path / "ds.dpb"
     assert cli(["bundle", "--stub-library", str(ARCHIVE), "--profile-dir",
                     str(prof), "--platform", "daisy-seed", "--version", "t",
+                    "--default-profile", "daisy-seed-stock-bl",
                     "-o", str(z)]) == 0
     a = dp.load_library(ARCHIVE)
     for lib in (dp.load_library(z), dp.load_library(unzip(z))):
@@ -158,11 +162,12 @@ def test_selftest_packs_identically_from_every_form(tmp_path_factory, cfg):
         pytest.skip(f"{app.name} not built (make -C tests/apps/selftest)")
     ds = ROOT / "src" / "stubs" / "daisy-seed" / "profiles"
     base = tmp_path_factory.getbasetemp() / "daisy-bundle"
-    z = base / "ds.zip"
+    z = base / "ds.dpb"
     if not z.exists():
         base.mkdir(exist_ok=True)
         assert cli(["bundle", "--stub-library", str(ARCHIVE), "--profile-dir",
                         str(ds), "--platform", "daisy-seed", "--version", "t",
+                        "--default-profile", "daisy-seed-stock-bl",
                         "-o", str(z)]) == 0
         unzip(z, "dir")
         (base / "dir").rename(base / "ds-dir")
@@ -191,8 +196,8 @@ def test_selftest_packs_identically_from_every_form(tmp_path_factory, cfg):
 # The bundle command
 
 def test_bundle_is_reproducible_and_laid_out(tmp_path):
-    z1 = synth(tmp_path, out="one.zip")
-    z2 = synth(tmp_path, out="two.zip")
+    z1 = synth(tmp_path, out="one.dpb")
+    z2 = synth(tmp_path, out="two.dpb")
     assert z1.read_bytes() == z2.read_bytes()
     with zipfile.ZipFile(z1) as zf:
         names = [i.filename for i in zf.infolist()]
@@ -224,7 +229,7 @@ def run_bundle(tmp_path, lib, profs):
     (tmp_path / "x.a").write_bytes(lib)
     return cli(["bundle", "--stub-library", str(tmp_path / "x.a"),
                     "--profile-dir", str(tmp_path / "pd"), "--platform", "p",
-                    "--version", "1", "-o", str(tmp_path / "x.zip")])
+                    "--version", "1", "-o", str(tmp_path / "x.dpb")])
 
 
 def test_bundle_refuses_a_library_that_fails_check_library(tmp_path):
@@ -232,7 +237,7 @@ def test_bundle_refuses_a_library_that_fails_check_library(tmp_path):
                                 attrs=V7EM))
     with pytest.raises(dp.DaisypackError, match="fails check-library"):
         run_bundle(tmp_path, bad, {"p": profile_body(lib="x.a")})
-    assert not (tmp_path / "x.zip").exists()
+    assert not (tmp_path / "x.dpb").exists()
 
 
 def test_bundle_refuses_objects_that_disagree_on_cpu_profile(tmp_path):
@@ -255,13 +260,14 @@ def test_bundle_refuses_bad_profiles(tmp_path):
         run_bundle(tmp_path, lib, {"p": "this is not toml ="})
     with pytest.raises(dp.DaisypackError, match="unknown key"):
         run_bundle(tmp_path, lib, {"p": profile_body(lib="x.a") + "[bogus]\n"})
-    assert not (tmp_path / "x.zip").exists()
+    assert not (tmp_path / "x.dpb").exists()
 
 
-def test_bundle_output_must_be_a_zip(tmp_path):
-    with pytest.raises(dp.DaisypackError, match="must be a .zip"):
+@pytest.mark.parametrize("name", ["o", "o.zip", "o.dpb.zip"])
+def test_bundle_output_must_be_a_dpb(tmp_path, name):
+    with pytest.raises(dp.DaisypackError, match=r"must be a \.dpb file"):
         cli(["bundle", "--stub-library", "x.a", "--profile-dir", ".",
-                 "--platform", "p", "--version", "1", "-o", str(tmp_path / "o")])
+                 "--platform", "p", "--version", "1", "-o", str(tmp_path / name)])
 
 
 def test_bundle_of_a_library_without_attributes_records_none(tmp_path, capsys):
@@ -291,7 +297,7 @@ def test_info_and_check_library_take_every_form(tmp_path, capsys):
 
 def test_stub_library_option_overrides_the_profiles_bundle(tmp_path):
     z = synth(tmp_path)
-    other = synth(tmp_path, attrs=dict(arch=10), out="v7m.zip", sub="s2")
+    other = synth(tmp_path, attrs=dict(arch=10), out="v7m.dpb", sub="s2")
     app, cfg = synth_app(tmp_path, dict(arch=13))
     r = pack(app, "-c", cfg, "--dry-run", "--bundle", z, "--stub-library", other)
     assert r.returncode == 0, r.stderr
@@ -562,7 +568,7 @@ def test_real_selftest_apps_and_library_carry_v7em_no_fp():
 # Finding bundles and profiles
 
 def layer_bundle(tmp_path, tag, name):
-    return synth(tmp_path, profiles={"p": profile_body(tag)}, out=f"{name}.zip",
+    return synth(tmp_path, profiles={"p": profile_body(tag)}, out=f"{name}.dpb",
                  sub=f"s-{name}")
 
 
@@ -574,10 +580,9 @@ def desc(tmp_path, dirs=(), bundles=()):
 
 def test_profile_search_order(tmp_path, monkeypatch):
     """--profile-dir, --bundle, $DAISYPACK_PROFILES, $DAISYPACK_BUNDLES,
-    <tool>/profiles, <tool>/bundles: the first match wins."""
+    <tool>/profiles, the sidecar *.dpb beside the tool: the first match wins."""
     tool = tmp_path / "tool"
     (tool / "profiles").mkdir(parents=True)
-    (tool / "bundles").mkdir()
     monkeypatch.setattr(dp, "__file__", str(tool / "daisypack.py"))
     dirs = {}
     for tag in "DET":
@@ -587,7 +592,7 @@ def test_profile_search_order(tmp_path, monkeypatch):
     bB = layer_bundle(tmp_path, "B", "bB")
     bF = layer_bundle(tmp_path, "F", "bF")
     bG = layer_bundle(tmp_path, "G", "bG")
-    (tool / "bundles" / "g.zip").write_bytes(bG.read_bytes())
+    (tool / "g.dpb").write_bytes(bG.read_bytes())
     monkeypatch.setenv("DAISYPACK_PROFILES", str(tmp_path / "dE"))
     monkeypatch.setenv("DAISYPACK_BUNDLES", str(bF))
     (tool / "profiles" / "p.toml").write_bytes(profile_body("T").encode())
@@ -601,17 +606,23 @@ def test_profile_search_order(tmp_path, monkeypatch):
     assert desc(tmp_path) == "T"
     (tool / "profiles" / "p.toml").unlink()
     assert desc(tmp_path) == "G"
-    # a bundle directory in <tool>/bundles is found too
-    (tool / "bundles" / "g.zip").unlink()
-    unzip(bG, "gdir")
-    (tmp_path / "gdir").rename(tool / "bundles" / "gdir")
-    assert desc(tmp_path) == "G"
+    # a --bundle or $DAISYPACK_BUNDLES turns the sidecar off
+    assert desc(tmp_path, bundles=[bB]) == "B"
+    monkeypatch.setenv("DAISYPACK_BUNDLES", str(bF))
+    (tool / "g.dpb").unlink()
+    assert desc(tmp_path) == "F"
+    # only *.dpb files beside the tool count, not other names or directories
+    (tool / "g.zip").write_bytes(bG.read_bytes())
+    monkeypatch.delenv("DAISYPACK_BUNDLES")
+    with pytest.raises(dp.DaisypackError, match="not found; searched"):
+        desc(tmp_path)
 
 
 def test_env_bundles_may_name_a_directory_of_bundles(tmp_path, monkeypatch):
     d = tmp_path / "many"
     d.mkdir()
-    (d / "x.zip").write_bytes(layer_bundle(tmp_path, "X", "bX").read_bytes())
+    (d / "x.dpb").write_bytes(layer_bundle(tmp_path, "X", "bX").read_bytes())
+    (d / "y.zip").write_bytes(layer_bundle(tmp_path, "Y", "bY").read_bytes())
     monkeypatch.setattr(dp, "__file__", str(tmp_path / "t" / "daisypack.py"))
     monkeypatch.setenv("DAISYPACK_BUNDLES", str(d))
     assert desc(tmp_path) == "X"
@@ -621,14 +632,14 @@ def test_missing_bundle_option_is_an_error(tmp_path):
     cfg = tmp_path / "ord.toml"
     cfg.write_bytes(b'profile = "p"\n')
     with pytest.raises(dp.DaisypackError, match="--bundle .*: not found"):
-        dp.load_config(cfg, [], [tmp_path / "nope.zip"])
+        dp.load_config(cfg, [], [tmp_path / "nope.dpb"])
 
 
 def test_not_found_names_the_bundles_searched(tmp_path):
     z = layer_bundle(tmp_path, "B", "bB")
     cfg = tmp_path / "ord.toml"
     cfg.write_bytes(b'profile = "zzz"\n')
-    with pytest.raises(dp.DaisypackError, match="not found; searched: .*bB.zip"):
+    with pytest.raises(dp.DaisypackError, match="not found; searched: .*bB.dpb"):
         dp.load_config(cfg, [], [z])
 
 

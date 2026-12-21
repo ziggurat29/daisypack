@@ -15,11 +15,12 @@ see section 1 and 13.13 of the design.)
 
 ## Status
 
-Working on the Daisy Seed: `pack` and `info`, LZ4, and stubs for the stock
-Daisy bootloader and for no bootloader, verified on hardware
-(`tests/target/`). The stub is linked at pack time from a component library
-(`pack --stub-library`, or the profile's `stub_library`); `pack --stub` still
-takes a prebuilt one. The design is
+Working on the Daisy Seed: `pack`, `info`, `unpack`, `check-library` and
+`bundle`; stored, LZ4 and deflate; stubs for the stock Daisy bootloader and
+for no bootloader, verified on hardware (`tests/target/`). The stub is linked
+at pack time from a component library (a bundle, `pack --stub-library`, or the
+profile's `stub_library`); `pack --stub` still takes a prebuilt one. The
+design is
 [docs/self-loading-image.md](docs/self-loading-image.md).
 
 ## Documents
@@ -34,18 +35,24 @@ takes a prebuilt one. The design is
 ## What is vended
 
 The vended form is not this repo. It is the tool, `daisypack.py` (one file,
-stdlib only), plus one zip per platform, a platform bundle. A bundle holds the
-stub component objects, the profiles and a manifest (design 13.8; user guide
-section 5a). `daisypack bundle` makes one from the component library the
-build produces, and `pack --bundle`, `$DAISYPACK_BUNDLES` or a `bundles/`
-directory beside the tool use it. Bundles are built into `dist/` and attached
-to GitHub releases.
+stdlib only), plus one `*.dpb` file per platform, a platform bundle. A bundle
+holds the stub component objects, the profiles and a manifest (design 13.8;
+user guide section 5a). `daisypack bundle` makes one from the component
+library the build produces, with `--default-profile NAME` naming the profile
+used when none is given. Drop the `.dpb` next to `daisypack.py` and run
+`python daisypack.py app.elf` to get `app.packed.elf`; `pack --bundle` and
+`$DAISYPACK_BUNDLES` name a bundle explicitly. Bundles are built into `dist/`
+and attached to GitHub releases.
 
 ## Clone
 
 ## Build
 
 ## Flash and debug
+
+The output is an ELF. Debug it as it is, or convert it with
+`arm-none-eabi-objcopy -O binary` or `-O ihex` to flash it. See user guide
+section 6.
 
 ## Layout
 

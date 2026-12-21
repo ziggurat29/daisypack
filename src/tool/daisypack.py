@@ -7,18 +7,20 @@ method for the sections that load into RAM, lays out the output (entry vector,
 app XIP content, stub, header, segment table, payloads) and checks it.
 
 Commands:
-  pack           the above. The stub is linked here from a component library
-                 (.a), or a prebuilt stub ELF is given with --stub. An image
-                 with nothing to load is written unchanged, with no stub; an
-                 image that is already packed is refused.
+  pack           the above (the default command: `daisypack.py app.elf` packs
+                 to app.packed.elf, with the profile a *.dpb bundle beside this
+                 script names). The stub is linked here from a component
+                 library (.a), or a prebuilt stub ELF is given with --stub. An
+                 image with nothing to load is written unchanged, with no stub;
+                 an image that is already packed is refused.
   unpack         rebuild the input ELF from a packed image, exactly when the
                  image carries its .daisypack.src provenance record (a repack
                  then gives the same image), else best effort.
   info           describe a stub, a bundle, or check a packed image.
   check-library  statically check a stub component library (an .a, a bundle
                  directory or a bundle zip).
-  bundle         make a platform bundle (a zip of objects, profiles and a
-                 manifest) from a component library and its profiles.
+  bundle         make a platform bundle (a *.dpb: a zip of objects, profiles
+                 and a manifest) from a component library and its profiles.
 
 Stdlib only. See docs/self-loading-image.md for the design (sections 3-5
 for the format and layout, 13 for stub components and the linker, 13.7a
@@ -744,6 +746,8 @@ class Profile:
                             # and the member), for the report
     bundle: object = None   # the Bundle whose objects are stub_library, if
                             # the profile named its own bundle's library
+    default_method: str = None    # [defaults] method (None: not set)
+    default_verify: bool = None   # [defaults] verify (None: not set)
 
 
 @dataclass
@@ -769,6 +773,7 @@ class Config:
     stub_add: list = field(default_factory=list)      # app [stub] add
     stub_remove: list = field(default_factory=list)   # app [stub] remove
     stub_params: dict = field(default_factory=dict)   # app [stub.params]
+    method_source: str = "tool default"   # where default_method came from
 
 
 def _read_toml(path):
@@ -812,8 +817,11 @@ def _deep_merge(base, over):
 #   profiles/NAME.toml
 
 MANIFEST = "manifest.toml"
-_MANIFEST_KEYS = {"bundle_format", "tool_interface", "platform", "version",
-                  "library", "cpu", "objects"}
+BUNDLE_SUFFIX = ".dpb"      # a convention: the file is a zip all the same
+_MANIFEST_REQUIRED = {"bundle_format", "tool_interface", "platform", "version",
+                      "library", "cpu", "objects"}
+# default_profile: the profile `pack` uses when no -c or --profile names one
+_MANIFEST_KEYS = _MANIFEST_REQUIRED | {"default_profile"}
 
 
 def _bundle_entry_ok(name, where):
@@ -897,7 +905,7 @@ class Bundle:
             raise DaisypackError(f"platform modules are not supported by this "
                                  f"tool (manifest names module {m['module']!r})")
         _check_keys(m, _MANIFEST_KEYS, mw)
-        for k in sorted(_MANIFEST_KEYS - set(m)):
+        for k in sorted(_MANIFEST_REQUIRED - set(m)):
             raise DaisypackError(f"{mw}: missing '{k}'")
         if m["bundle_format"] != BUNDLE_FORMAT or not _is_int(m["bundle_format"]):
             raise DaisypackError(f"{mw}: bundle_format {m['bundle_format']!r} "
@@ -940,6 +948,15 @@ class Bundle:
                 raise DaisypackError(f"{where}: unexpected entry {n!r} (a bundle "
                                      f"holds {MANIFEST}, objects/*.o and "
                                      f"profiles/*.toml)")
+        if "default_profile" in m:
+            dp_name = m["default_profile"]
+            if not isinstance(dp_name, str) or not dp_name:
+                raise DaisypackError(f"{mw}: default_profile must be a "
+                                     f"non-empty string")
+            if dp_name not in profiles:
+                raise DaisypackError(
+                    f"{mw}: default_profile {dp_name!r} is not a profile in "
+                    f"the bundle (it has: {', '.join(sorted(profiles))})")
         self._manifest = m
         self._members = [(o[8:], files[o]) for o in objs]
         self._profiles = profiles
@@ -949,6 +966,11 @@ class Bundle:
     def manifest(self):
         self._load()
         return self._manifest
+
+    @property
+    def default_profile(self):
+        """The manifest's default_profile, or None (an older bundle)."""
+        return self.manifest.get("default_profile")
 
     @property
     def members(self):
@@ -973,43 +995,130 @@ def _is_bundle_path(p):
 
 
 def _bundles_in(d):
-    """The bundles in a directory: each *.zip, and each sub-directory that
+    """The bundles in a directory: each *.dpb, and each sub-directory that
     holds a manifest."""
     d = Path(d)
     if not d.is_dir():
         return []
     out = []
     for e in sorted(d.iterdir()):
-        if (e.is_file() and e.suffix.lower() == ".zip") or \
+        if (e.is_file() and e.suffix.lower() == BUNDLE_SUFFIX) or \
                 (e.is_dir() and (e / MANIFEST).is_file()):
             out.append(Bundle(e))
     return out
 
 
-def default_profile_dirs(extra=(), bundles=()):
-    """Where a profile is looked for, in order: --profile-dir directories,
-    --bundle bundles, $DAISYPACK_PROFILES directories, $DAISYPACK_BUNDLES
-    bundles (or directories of them), <tool dir>/profiles, and the bundles in
-    <tool dir>/bundles. A list of directories (Path) and Bundles."""
-    locs = [Path(d) for d in extra]
-    for b in bundles:
-        if not _is_bundle_path(b):
-            raise DaisypackError(f"--bundle {b}: not found (want a bundle zip "
-                                 f"or directory)")
-        locs.append(Bundle(b))
-    env = os.environ.get("DAISYPACK_PROFILES", "")
-    locs += [Path(d) for d in env.split(os.pathsep) if d]
+def _tool_dir():
+    """The directory daisypack.py is in (looked up on each call)."""
+    return Path(__file__).resolve().parent
+
+
+def sidecar_bundles():
+    """The *.dpb files directly beside daisypack.py: a bundle dropped next to
+    the tool is used without being named."""
+    d = _tool_dir()
+    if not d.is_dir():
+        return []
+    return [Bundle(e) for e in sorted(d.iterdir())
+            if e.is_file() and e.suffix.lower() == BUNDLE_SUFFIX]
+
+
+def _env_bundles():
+    """The bundles $DAISYPACK_BUNDLES names (each a bundle, or a directory of
+    them)."""
+    out = []
     for d in os.environ.get("DAISYPACK_BUNDLES", "").split(os.pathsep):
         if not d:
             continue
         if Path(d).is_dir() and not (Path(d) / MANIFEST).is_file():
-            locs += _bundles_in(d)      # a directory of bundles
+            out += _bundles_in(d)       # a directory of bundles
         elif Path(d).exists():
-            locs.append(Bundle(d))
-    here = Path(__file__).resolve().parent
-    locs.append(here / "profiles")
-    locs += _bundles_in(here / "bundles")
+            out.append(Bundle(d))
+    return out
+
+
+def _explicit_bundles(bundles):
+    out = []
+    for b in bundles:
+        if not _is_bundle_path(b):
+            raise DaisypackError(f"--bundle {b}: not found (want a bundle "
+                                 f"file or directory)")
+        out.append(Bundle(b))
+    return out
+
+
+class SidecarSet:
+    """Several sidecar bundles, searched as one place: a profile name may be
+    in only one of them, since nothing says which the user meant."""
+
+    def __init__(self, bundles):
+        self.bundles = list(bundles)
+
+    def __str__(self):
+        return ", ".join(str(b) for b in self.bundles)
+
+    def ambiguity(self, what):
+        return DaisypackError(f"{what}: there are several sidecar bundles "
+                              f"beside daisypack.py ({self}); pass --bundle "
+                              f"to say which")
+
+
+def default_profile_dirs(extra=(), bundles=()):
+    """Where a profile is looked for, in order: --profile-dir directories,
+    --bundle bundles, $DAISYPACK_PROFILES directories, $DAISYPACK_BUNDLES
+    bundles (or directories of them), <tool dir>/profiles, and, when no
+    --bundle is given and $DAISYPACK_BUNDLES is unset, the sidecar bundles
+    (*.dpb beside daisypack.py). A list of directories (Path), Bundles and
+    (for several sidecars) a SidecarSet."""
+    locs = [Path(d) for d in extra]
+    locs += _explicit_bundles(bundles)
+    env = os.environ.get("DAISYPACK_PROFILES", "")
+    locs += [Path(d) for d in env.split(os.pathsep) if d]
+    envb = _env_bundles()
+    locs += envb
+    locs.append(_tool_dir() / "profiles")
+    if not bundles and not _env_bundles_named():
+        side = sidecar_bundles()
+        if len(side) == 1:
+            locs += side
+        elif side:
+            locs.append(SidecarSet(side))
     return locs
+
+
+def _env_bundles_named():
+    return any(os.environ.get("DAISYPACK_BUNDLES", "").split(os.pathsep))
+
+
+def default_bundle(bundles=()):
+    """The one bundle whose default_profile `pack` uses when nothing names a
+    profile: the --bundle given (if one), else the one $DAISYPACK_BUNDLES
+    names, else the sidecar. Zero or several is an error."""
+    if bundles:
+        found, how = _explicit_bundles(bundles), "--bundle"
+    elif _env_bundles_named():
+        found, how = _env_bundles(), "$DAISYPACK_BUNDLES"
+    else:
+        found, how = sidecar_bundles(), "sidecar"
+    if len(found) == 1:
+        return found[0]
+    hint = ("name a profile with --profile NAME or -c APP.toml, or pass "
+            "--bundle")
+    if not found:
+        if how == "sidecar":
+            raise DaisypackError(
+                f"no profile named: there is no bundle (*.dpb) beside "
+                f"{_tool_dir() / 'daisypack.py'} and no --bundle was given; "
+                f"{hint}")
+        raise DaisypackError(f"no profile named: no bundle found ({how}); "
+                             f"{hint}")
+    where = {"--bundle": "--bundle names", "$DAISYPACK_BUNDLES": "$DAISYPACK_BUNDLES "
+             "names", "sidecar": "there are"}[how]
+    raise DaisypackError(
+        f"no profile named, and {where} {len(found)} bundles "
+        f"({', '.join(str(b) for b in found)}) so there is no one default; "
+        f"pass --bundle with a single bundle, or --profile NAME or -c "
+        f"APP.toml")
 
 
 class _FileProfile:
@@ -1062,6 +1171,14 @@ def _find_profile(name, dirs):
             if name in d.profiles:
                 return _BundleProfile(d, name)
             continue
+        if isinstance(d, SidecarSet):
+            have = [b for b in d.bundles if name in b.profiles]
+            if len(have) > 1:
+                raise d.ambiguity(f"profile '{name}' is in "
+                                  f"{', '.join(str(b) for b in have)}")
+            if have:
+                return _BundleProfile(have[0], name)
+            continue
         p = Path(d) / (name + ".toml")
         if p.is_file():
             return _FileProfile(p)
@@ -1071,7 +1188,8 @@ def _find_profile(name, dirs):
 
 _PROFILE_KEYS = {"description", "stub", "vectors", "extends", "memory",
                  "region", "host", "scratch", "stub_library", "components",
-                 "handoff"}
+                 "handoff", "defaults"}
+_DEFAULTS_KEYS = {"method", "verify"}       # a profile's or an app's [defaults]
 _STUB_TABLE_KEYS = {"params"}                     # a profile's [stub] table
 _APP_STUB_KEYS = {"add", "remove", "params", "needs", "irq"}   # an app's [stub]
 _HANDOFF_KEYS = {"launcher_leaves", "needs", "irq"}   # a profile's [handoff]
@@ -1175,6 +1293,8 @@ def _load_profile_dict(src, dirs, stack):
             d["stub_library"] = src.sibling(d["stub_library"])
     if "components" in d:
         _name_list(d["components"], f"{where} components")
+    if "defaults" in d:
+        _check_defaults(d["defaults"], f"{where} [defaults]")
     if "handoff" in d:
         _check_keys(d["handoff"], _HANDOFF_KEYS, f"{where} [handoff]")
         for k in _HANDOFF_TAG_KEYS & set(d["handoff"]):
@@ -1264,7 +1384,8 @@ def _build_profile(d, name, path, origin=""):
                    list(d.get("handoff", {}).get("launcher_leaves", [])),
                    list(d.get("handoff", {}).get("needs", [])),
                    d.get("handoff", {}).get("irq", "restore"),
-                   origin, bundle)
+                   origin, bundle, d.get("defaults", {}).get("method"),
+                   d.get("defaults", {}).get("verify"))
 
 
 _APP_KEYS = {"profile", "defaults", "sections", "app", "reserve", "region",
@@ -1282,32 +1403,130 @@ def _check_bool(v, where):
         raise DaisypackError(f"{where}: expected true or false")
 
 
-def load_config(app_toml, profile_dirs=(), bundles=()):
-    app_toml = Path(app_toml)
-    d = _read_toml(app_toml)
-    where = str(app_toml)
-    _check_keys(d, _APP_KEYS, where)
-    if "profile" not in d:
-        raise DaisypackError(f"{where}: missing 'profile'")
+def _check_defaults(t, where):
+    """A [defaults] table (a profile's or an app's): method and verify."""
+    _check_keys(t, _DEFAULTS_KEYS, where)
+    if "method" in t:
+        _check_method(t["method"], f"{where} method")
+    if "verify" in t:
+        _check_bool(t["verify"], f"{where} verify")
+
+
+def _choose_profile(dflt, elf, profile_dirs, bundles, method, verify):
+    """With nothing naming a profile: pick one from the bundle `dflt` by what
+    fits `elf`. Fit is about addresses only (row planning succeeds for the
+    profile), not size. Returns (profile name, reason)."""
+    fits, why = [], {}
+    for name in sorted(dflt.profiles):
+        cfg = load_config(None, profile_dirs, bundles, method=method,
+                          verify=verify, _pick=(dflt, name))
+        try:
+            _plan_rows(elf, cfg)
+        except DaisypackError as e:
+            why[name] = str(e)
+        else:
+            fits.append(name)
+    named = dflt.default_profile
+    if not fits:
+        lines = "".join(f"\n  {n}: {w}" for n, w in why.items())
+        raise DaisypackError(
+            f"no profile in {dflt} fits {elf.path}:{lines}\n"
+            f"name a profile with --profile NAME or -c APP.toml")
+    if len(fits) == 1:
+        only = ("the only profile in the bundle" if len(dflt.profiles) == 1
+                else "the only profile that fits this ELF")
+        return fits[0], only
+    if named in fits:
+        also = ", ".join(n for n in fits if n != named)
+        return named, f"bundle default; also fits: {also}"
+    if named is None:
+        why_not = f"{dflt} names no default_profile"
+    else:
+        why_not = (f"the bundle's default profile {named} does not fit this "
+                   f"ELF")
+    raise DaisypackError(
+        f"several profiles in {dflt} fit {elf.path} ({', '.join(fits)}) and "
+        f"{why_not}; pass --profile NAME to choose")
+
+
+def load_config(app_toml, profile_dirs=(), bundles=(), profile=None,
+                method=None, verify=None, elf=None, _pick=None):
+    """The effective configuration of a pack.
+
+    `app_toml` is the app config, or None for none: then the app's settings
+    are all empty and the profile is `profile` (a name, or a path ending in
+    .toml), else the one the bundle in effect gives: with `elf`, the profile
+    that fits it (the default_profile if several do), without, the bundle's
+    default_profile. `method` and `verify` are the command line's (--method,
+    --verify). `_pick` is (bundle, name), internal."""
+    note = ""
+    if app_toml is not None:
+        app_toml = Path(app_toml)
+        d = _read_toml(app_toml)
+        where = str(app_toml)
+        _check_keys(d, _APP_KEYS, where)
+        if "profile" not in d:
+            raise DaisypackError(f"{where}: missing 'profile'")
+        if profile is not None:
+            raise DaisypackError("--profile and an app config (-c) are "
+                                 "exclusive: the config names the profile")
+        pname, dflt = d["profile"], None
+        base = app_toml.parent
+    else:
+        d, where, base = {}, "(no app config)", Path.cwd()
+        pname, dflt = profile, None
+        if _pick is not None:
+            dflt, pname = _pick
+        elif pname is None:
+            dflt = default_bundle(bundles)
+            if elf is not None:
+                pname, note = _choose_profile(dflt, elf, profile_dirs, bundles,
+                                              method, verify)
+            else:
+                pname = dflt.default_profile
+            if pname is None:
+                raise DaisypackError(f"{dflt} names no default_profile (an "
+                                     f"older bundle); pass --profile NAME or "
+                                     f"-c APP.toml")
 
     dirs = default_profile_dirs(profile_dirs, bundles)
-    pname = d["profile"]
     if pname.endswith(".toml"):
-        ppath = (app_toml.parent / pname).resolve()
+        ppath = (base / pname).resolve()
         if not ppath.is_file():
             raise DaisypackError(f"profile file {ppath} not found")
         psrc = _FileProfile(ppath)
+    elif dflt is not None:
+        # the default profile of a bundle: that bundle's own, whatever else
+        # of the same name a search would find first
+        psrc = _BundleProfile(dflt, pname)
     else:
         psrc = _find_profile(pname, dirs)
     prof = _build_profile(_load_profile_dict(psrc, dirs, []), psrc.stem,
                           psrc.path, psrc.label)
+    if note:
+        prof.origin += f" ({note})"
 
-    _check_keys(d.get("defaults", {}), {"method", "verify"}, f"{where} [defaults]")
     defaults = d.get("defaults", {})
-    method = defaults.get("method", DEFAULT_METHOD)
-    _check_method(method, f"{where} [defaults] method")
-    verify = defaults.get("verify", False)
-    _check_bool(verify, f"{where} [defaults] verify")
+    _check_defaults(defaults, f"{where} [defaults]")
+    # method: the app's [sections] entry (below), then --method, then the
+    # app's [defaults], then the profile's [defaults], then the tool's
+    if method is not None:
+        _check_method(method, "--method")
+        msrc = "--method"
+    elif "method" in defaults:
+        method, msrc = defaults["method"], "app config"
+    elif prof.default_method is not None:
+        method, msrc = prof.default_method, f"profile {prof.name}"
+    else:
+        method, msrc = DEFAULT_METHOD, "tool default"
+    if verify:
+        verify = True
+    elif "verify" in defaults:
+        verify = defaults["verify"]
+    elif prof.default_verify is not None:
+        verify = prof.default_verify
+    else:
+        verify = False
 
     sections = {}
     for sname, s in d.get("sections", {}).items():
@@ -1372,7 +1591,7 @@ def load_config(app_toml, profile_dirs=(), bundles=()):
     if "irq" in st:     # replaces the profile's
         prof.irq = _irq_policy(st["irq"], f"{where} [stub]")
     return Config(app_toml, prof, method, verify, sections, vectors, reserves,
-                  add, remove, sparams)
+                  add, remove, sparams, msrc)
 
 
 # ---------------------------------------------------------------------------
@@ -2172,6 +2391,8 @@ def cmd_check_library(args):
     nd = sum(len(c.decoders) for c in lib.comps.values())
     cpu = lib.cpu.text if lib.cpu else "none (no ARM build attributes)"
     print(f"{args.library}: cpu {cpu}")
+    print(f"{args.library}: decodes "
+          + (", ".join(method_names(library_methods(lib))) or "none"))
     print(f"{args.library}: {len(lib.comps)} components, {nh} hooks, "
           f"{nd} decoders: " + (f"{len(errs)} error{'s' if len(errs) != 1 else ''}"
                                 if errs else "OK"))
@@ -3203,6 +3424,7 @@ class Layout:
     xip_secs: list = field(default_factory=list)  # Section, stored in place
     packed: "Packed" = None    # assembled image (None while the stub is not built)
     vectors_symbol: str = ""   # the app vectors symbol plan() resolved
+    method_note: str = ""      # the default method and where it came from
 
     @property
     def image_size(self):
@@ -3711,7 +3933,8 @@ def plan(elf, config, stub):
                  app_vectors, app_reset, [tuple(r) for r in runs], stub,
                  stub_start, stub_end, header_addr, table_addr, rows, image_end,
                  config.reserves, host, warnings, startup, scratch,
-                 sorted(xip, key=lambda s: s.lma), vectors_symbol=vsym)
+                 sorted(xip, key=lambda s: s.lma), vectors_symbol=vsym,
+                 method_note=f"{config.default_method} ({config.method_source})")
     # Assemble now (dry run too): CRCs and fill go in the report, and a dry
     # run must fail exactly where a real one would.
     lay.packed = assemble(elf, lay)
@@ -4219,6 +4442,8 @@ def format_report(lay):
                f"   (profile {prof.name})")
     if prof.origin:
         out.append(f"profile    {prof.name} from {prof.origin}")
+    if lay.method_note:
+        out.append(f"method     {lay.method_note}")
     out.append(f"vector    {hexa(lay.vector_addr)} .. {hexa(lay.vector_addr + 8)}"
                f"   {lay.vector_note}")
     for start, end, names in lay.xip_runs:
@@ -4308,6 +4533,34 @@ def _cli_params(items):
     return out
 
 
+def library_methods(lib):
+    """The method ids the library's components decode."""
+    return {d.method for c in lib.comps.values() for d in c.decoders}
+
+
+def method_names(ids):
+    """The storage methods among `ids`, by name, as a list of text. An id this
+    tool has no encoder for is said so (xip and zero are row kinds, not
+    methods a user picks)."""
+    return [_METHOD_NAMES.get(m, f"method {m} (this tool cannot encode it)")
+            for m in sorted(ids) if m not in (METHOD_IN_PLACE, METHOD_ZERO)]
+
+
+def check_methods_decodable(config, elf, decodable, label):
+    """Every method the rows will use must be one the stub can decode
+    (`decodable`: method ids, from the library or bundle being linked) as well
+    as one this tool can encode (COMPRESSORS: _check_method refuses any other
+    name). Fails before anything is compressed."""
+    used = {r.method for r in _plan_rows(elf, config)[4]
+            if r.method not in ("xip", "zero")}
+    missing = sorted(m for m in used if _METHOD_IDS[m] not in decodable)
+    if missing:
+        have = ", ".join(method_names(decodable)) or "none"
+        which = ", ".join(missing)
+        verb = "is not one of them" if len(missing) == 1 else "are not among them"
+        raise DaisypackError(f"{label}: decodes {have}; {which} {verb}")
+
+
 def stub_request(config, elf, args):
     """The StubRequest of a pack: the profile's components, the app config's
     and the command line's adds, removes and parameters (later wins), and the
@@ -4395,21 +4648,44 @@ def resolve_stub(config, elf, args=None, dry_run=False):
                                      f"(not built?)")
             return StubInfo(lib_path, False, PLACEHOLDER_STUB_SIZE)
         lib = load_library(lib_path)
+    check_methods_decodable(config, elf, library_methods(lib),
+                            str(bundle.source if bundle else lib_path))
     note = cpu_check(lib, elf)
     st = link_stub(lib, stub_request(config, elf, args), link_options(args))
     st.cpu_note = note
     return st
 
 
+def default_output(path):
+    """app.elf -> app.packed.elf, beside the input."""
+    p = Path(path)
+    return p.with_name(p.stem + ".packed.elf")
+
+
 def cmd_pack(args):
+    profile = getattr(args, "profile", None)
+    if args.config and profile:
+        raise DaisypackError("-c and --profile are exclusive: the app config "
+                             "names the profile")
     if not args.dry_run and not args.output:
-        raise DaisypackError("pack: -o OUT.elf is required (or use --dry-run)")
+        args.output = str(default_output(args.input))
+        if Path(args.output).resolve() == Path(args.input).resolve():
+            raise DaisypackError(f"the default output {args.output} is the "
+                                 f"input; give -o")
+    elf = None
+    if not args.config and not profile:
+        # nothing names a profile: it is chosen by what fits the ELF
+        elf = read_elf(args.input)
+        refuse_packed(elf, args.input)
     config = load_config(args.config, args.profile_dir,
-                         getattr(args, "bundle", None) or [])
+                         getattr(args, "bundle", None) or [],
+                         profile=profile, method=getattr(args, "method", None),
+                         verify=getattr(args, "verify", False), elf=elf)
     if args.stub and args.stub_library:
         raise DaisypackError("--stub and --stub-library are exclusive")
-    elf = read_elf(args.input)
-    refuse_packed(elf, args.input)
+    if elf is None:
+        elf = read_elf(args.input)
+        refuse_packed(elf, args.input)
     if not _plan_rows(elf, config)[4]:
         # Nothing for a stub to do: attach none, patch nothing, and write the
         # app as it is (every check that applies to the app still ran).
@@ -4698,7 +4974,13 @@ def format_bundle_info(path):
            f"cpu        {m['cpu']}",
            f"objects    {len(m['objects'])}",
            f"members    crc32 0x{lib.crc:08X}",
+           f"methods    decodes " + (", ".join(method_names(
+               library_methods(lib))) or "none"),
            f"profiles   {len(b.profiles)}: " + ", ".join(sorted(b.profiles)),
+           "default    " + (f"profile {m['default_profile']}"
+                           if "default_profile" in m else
+                           "none (pack uses the only profile that fits "
+                           "the ELF, else needs --profile or -c)"),
            "check      " + (f"{len(errs)} error{'s' if len(errs) != 1 else ''} "
                            f"(daisypack check-library lists them)" if errs
                            else "library OK")]
@@ -5205,15 +5487,18 @@ def _toml_str(s):
     return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def manifest_text(platform, version, library, cpu, objects):
+def manifest_text(platform, version, library, cpu, objects,
+                  default_profile=None):
     lines = ["# daisypack platform bundle (made by `daisypack bundle`)",
              f"bundle_format = {BUNDLE_FORMAT}",
              f"tool_interface = {TOOL_INTERFACE}",
              f"platform = {_toml_str(platform)}",
              f"version = {_toml_str(version)}",
              f"library = {_toml_str(library)}",
-             f"cpu = {_toml_str(cpu)}",
-             "objects = ["]
+             f"cpu = {_toml_str(cpu)}"]
+    if default_profile is not None:
+        lines.append(f"default_profile = {_toml_str(default_profile)}")
+    lines += ["objects = ["]
     lines += [f"  {_toml_str('objects/' + o)}," for o in objects]
     lines.append("]")
     return "\n".join(lines) + "\n"
@@ -5236,8 +5521,9 @@ def zip_bytes(entries):
 def cmd_bundle(args):
     libpath = Path(args.stub_library)
     out = Path(args.output)
-    if out.suffix.lower() != ".zip":
-        raise DaisypackError(f"bundle: -o {out}: the output must be a .zip")
+    if out.suffix.lower() != BUNDLE_SUFFIX:
+        raise DaisypackError(f"bundle: -o {out}: the output must be a "
+                             f"{BUNDLE_SUFFIX} file")
     lib = load_library(libpath)
     if lib.form != "ar":
         raise DaisypackError(f"bundle: --stub-library {libpath} must be the "
@@ -5263,6 +5549,17 @@ def cmd_bundle(args):
     tomls = sorted(pdir.glob("*.toml"), key=lambda p: p.name)
     if not tomls:
         raise DaisypackError(f"bundle: no *.toml profiles in {pdir}")
+    stems = [p.stem for p in tomls]
+    default = getattr(args, "default_profile", None)
+    if default is None:
+        if len(stems) > 1:
+            raise DaisypackError(f"bundle: {pdir} has {len(stems)} profiles "
+                                 f"({', '.join(stems)}); say which `pack` "
+                                 f"uses by default with --default-profile NAME")
+        default = stems[0]
+    elif default not in stems:
+        raise DaisypackError(f"bundle: --default-profile {default}: not a "
+                             f"profile in {pdir} (it has: {', '.join(stems)})")
     entries = []
     for p in tomls:
         src = _FileProfile(p)
@@ -5283,7 +5580,8 @@ def cmd_bundle(args):
     if lib.cpu is None:
         print("warning: no object carries ARM build attributes; the cpu check "
               "will be skipped for this bundle", file=sys.stderr)
-    manifest = manifest_text(args.platform, args.version, lib.name, cpu, names)
+    manifest = manifest_text(args.platform, args.version, lib.name, cpu, names,
+                             default)
     files = [(MANIFEST, manifest.encode("utf-8"))]
     files += [(f"objects/{n}", d) for n, d in lib.members]
     files += entries
@@ -5296,7 +5594,8 @@ def cmd_bundle(args):
     print(f"platform   {args.platform}  version {args.version}")
     print(f"library    {lib.name}: {len(names)} objects, cpu {cpu}, members "
           f"crc32 0x{lib.crc:08X}")
-    print(f"profiles   {len(entries)}: " + ", ".join(p.stem for p in tomls))
+    print(f"profiles   {len(entries)}: " + ", ".join(stems)
+          + f" (default {default})")
     return 0
 
 
@@ -5314,20 +5613,35 @@ def build_parser():
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("pack", help="pack an ELF")
     p.add_argument("input", metavar="IN.elf")
-    p.add_argument("-c", "--config", required=True, metavar="APP.toml")
-    p.add_argument("-o", "--output", metavar="OUT.elf")
+    p.add_argument("-c", "--config", metavar="APP.toml",
+                   help="app config, for fine control (default: none; the "
+                        "profile's settings apply)")
+    p.add_argument("--profile", metavar="NAME",
+                   help="the profile to use, with no app config (default: the "
+                        "default_profile of the bundle); exclusive with -c")
+    p.add_argument("--method", choices=list(COMPRESSORS), metavar="NAME",
+                   help="storage method for the sections that load into RAM "
+                        f"({', '.join(COMPRESSORS)}); per-section settings in "
+                        f"an app config still win (default: the profile's, "
+                        f"else {DEFAULT_METHOD})")
+    p.add_argument("--verify", action="store_true",
+                   help="have the stub check every row's CRC after loading")
+    p.add_argument("-o", "--output", metavar="OUT.elf",
+                   help="the packed ELF (default: the input's name with "
+                        ".packed.elf, beside it)")
     p.add_argument("--dry-run", action="store_true",
                    help="print the layout only; write nothing")
     p.add_argument("--map", metavar="FILE", help="also write the layout report")
     p.add_argument("--profile-dir", action="append", default=[], metavar="DIR",
                    help="extra profile search directory (repeatable)")
     p.add_argument("--bundle", action="append", default=[], metavar="PATH",
-                   help="a platform bundle (zip or directory) to find profiles "
-                        "in, and whose library a bundle profile links "
-                        "(repeatable; also $DAISYPACK_BUNDLES)")
+                   help="a platform bundle (a .dpb or a directory) to find "
+                        "profiles in, and whose library a bundle profile "
+                        "links (repeatable; also $DAISYPACK_BUNDLES). "
+                        "Default: the *.dpb beside daisypack.py")
     p.add_argument("--stub-library", metavar="LIB",
                    help="link the stub from this component library: an .a, a "
-                        "bundle directory or a bundle zip (default: the "
+                        "bundle directory or a bundle file (default: the "
                         "profile's stub_library)")
     p.add_argument("--stub-add", action="append", default=[], metavar="COMP",
                    help="add a component to the stub (repeatable)")
@@ -5365,22 +5679,33 @@ def build_parser():
     c = sub.add_parser("check-library",
                        help="statically check a stub component library")
     c.add_argument("library", metavar="LIB",
-                   help="an .a, a bundle directory or a bundle zip")
+                   help="an .a, a bundle directory or a bundle file")
     c.set_defaults(func=cmd_check_library)
-    b = sub.add_parser("bundle", help="make a platform bundle (a zip) from a "
-                                      "component library and its profiles")
+    b = sub.add_parser("bundle", help="make a platform bundle (a .dpb, which "
+                                      "is a zip) from a component library "
+                                      "and its profiles")
     b.add_argument("--stub-library", required=True, metavar="LIB.a",
                    help="the component library (an .a; it is checked first)")
     b.add_argument("--profile-dir", required=True, metavar="DIR",
                    help="the directory of the platform's profile TOMLs")
     b.add_argument("--platform", required=True, metavar="NAME")
     b.add_argument("--version", required=True, metavar="V")
-    b.add_argument("-o", "--output", required=True, metavar="OUT.zip")
+    b.add_argument("--default-profile", metavar="NAME",
+                   help="the profile `pack` uses when none is named (required "
+                        "if the directory has several profiles)")
+    b.add_argument("-o", "--output", required=True, metavar="OUT.dpb")
     b.set_defaults(func=cmd_bundle)
     return ap
 
 
+COMMANDS = ("pack", "info", "unpack", "check-library", "bundle")
+
+
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    # `daisypack.py app.elf` is `daisypack.py pack app.elf`
+    if argv and argv[0] not in COMMANDS and argv[0] not in ("-h", "--help"):
+        argv.insert(0, "pack")
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)

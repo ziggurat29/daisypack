@@ -25,7 +25,7 @@ Claims are marked as in the design doc: **[verified]**, **[decided]**,
 
 ## 2. Stock Daisy bootloader **[verified]**
 
-From the DaisyBootloader source, `shared/bootloader.cpp` (`startup_process`,
+From the stock Daisy bootloader's source, `shared/bootloader.cpp` (`startup_process`,
 `FillTargetMemory`, `LoadProgramAndJump`) and `shared/bootloader.h`:
 
 - **Acceptance.** It accepts an image if word 0 (SP) is not in QSPI,
@@ -169,7 +169,7 @@ relevant.
    equivalent of libDaisy's `ResetToBootloader(DAISY_INFINITE_TIMEOUT)`:
    write `boot_info.status = INF_TIMEOUT` and reset.
 4. **libDaisy believes a bootloader exists whenever the app runs from RAM**
-   **[verified in source; effect not measured]**.
+   **[verified in source; fix measured 2026-12-20]**.
    - **What libDaisy does.** `DaisySeed::Init()` reads
      `System::GetBootloaderVersion()`. That returns `NONE` only if
      `SCB->VTOR` is in internal flash. Otherwise it reads
@@ -194,6 +194,29 @@ relevant.
      - version: `LT_v6_0 0`, `NONE 1`, `v6_0 2`, `v6_1 3`.
    - **Consequence.** In that profile, `ResetToBootloader(...)` just resets
      into the stub, which is harmless.
+   - **Measured on a libDaisy app (2026-12-20).** A `BOOT_SRAM` libDaisy
+     app (USB audio, about 146 KB) was packed unchanged under both
+     profiles:
+     - `daisy-seed-no-bl`, deflate: 99,401 B in internal flash;
+     - `daisy-seed-stock-bl`, lz4: 112,137 B in QSPI behind the stock
+       bootloader v6.4.
+
+     The method:
+     - Before each reset, `boot_info` was cleared to zeros over SWD, so
+       every value read afterwards was written during that boot.
+     - The core was halted once the app was running, and these were read.
+
+     | | no-bl | stock-bl |
+     |---|---|---|
+     | `SystemCoreClock` | 480000000 | 480000000 |
+     | `RCC_CFGR` | `0x1B` (PLL1) | `0x1B` (PLL1) |
+     | `boot_info` (status, data, version) | `0, 0, 3`: from the stub | `0, 0x90040000, 3`: from the bootloader |
+     | `SCB->VTOR` | `0x24000000` | `0x24000000` |
+     | `CFSR` | 0 | 0 |
+
+     The stock-bl stub leaves `boot_info` alone, as designed. Under both
+     profiles the app enumerated on USB, and audio played through its audio
+     device and its serial ports, tested by hand.
 
 ## 8. Open questions for this board
 
