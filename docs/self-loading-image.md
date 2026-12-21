@@ -431,18 +431,18 @@ profile    daisy-seed-stock-bl from .../profiles/daisy-seed-stock-bl.toml
 method     lz4 (app config)
 vector     0x90040000 .. 0x90040008   patched: app vector table, word 1 -> stub
 app XIP    0x90040000 .. 0x900405AC   .isr_vector .text .data
-stub       0x900405B0 .. 0x900409DC   daisy-seed.a (1,068 B, 'daisy-seed-stock-bl:537e2d2b', ABI 1; decodes lz4, stored, xip, zero)
+stub       0x900405B0 .. 0x90040A7C   daisy-seed.a (1,228 B, 'daisy-seed-stock-bl:a1062c3f', ABI 1; decodes lz4, stored, xip, zero)
   cpu      library v7E-M, app v7E-M: ok
   linked   daisy-seed.a: dispatch=generated decoders=used layout=packed
   comp     head             v1      36 B  always
   comp     core             v2     224 B  always
   comp     ds_d2sram_clock  v1      28 B  profile
   comp     ds_fail_dfu      v1      60 B  profile
+  comp     ds_cache_enable  v1      66 B  profile
   comp     ds_cache_handoff v1     128 B  profile
   comp     crc32            v1     116 B  needed by core for dp_crc32
   comp     ds_bkp           v1      44 B  needed by ds_fail_dfu for ds_bkp_enable
-  comp     ds_cache_util    v1      66 B  needed by ds_cache_handoff for ds_dcache_setway
-  comp     ds_ccr_now       v1      10 B  default for ds_launcher_ccr (needed by ds_cache_handoff)
+  comp     ds_cache_util    v1     170 B  needed by ds_cache_handoff for ds_dcache_setway
   comp     dec_stored       v1      28 B  decoder for method 1 (stored), which the rows use
   comp     dec_lz4          v1     220 B  decoder for method 2 (lz4), which the rows use
   comp     dec_zero         v1      18 B  decoder for method 4 (zero), which the rows use
@@ -452,6 +452,7 @@ stub       0x900405B0 .. 0x900409DC   daisy-seed.a (1,068 B, 'daisy-seed-stock-b
   leaves   core              VTOR set to the app's vector table, MSP and PRIMASK as the app expects
   leaves   ds_d2sram_clock   D2 SRAM1..3 clocks on
   on fail  ds_fail_dfu       does not return: system reset into the stock bootloader's DFU
+  leaves   ds_cache_enable   I-cache and/or D-cache on during the load; the hand-off restores the launcher's state; backup SRAM word 0x38800FEC holds the launcher's CCR
   leaves   ds_cache_handoff  D-cache cleaned and off unless the launcher had it on, I-cache invalidated, CCR cache enables as the launcher left them
   leaves   ds_bkp            backup SRAM bus clock on, PWR_CR1.DBP set
   state    set for the app: vtor (core), msp (core)
@@ -459,19 +460,21 @@ stub       0x900405B0 .. 0x900409DC   daisy-seed.a (1,068 B, 'daisy-seed-stock-b
   state    from launcher: fpu, d2sram-clocks (also ds_d2sram_clock), bkpsram-access (also ds_bkp)
   needs    fpu: launcher
   irq      restore: PRIMASK as the launcher left it; interrupt sources untouched
-  entry    none; no hooks: bound to dp_decode's return 0
+  entry    cache_enable (ds_cache_enable 00200); bound to cache_enable (one hook)
   bringup  d2sram_clock (ds_d2sram_clock 00500); bound to d2sram_clock (one hook)
   handoff  caches_handoff (ds_cache_handoff 99999); bound to caches_handoff (one hook)
   decoders 1 decode_stored (dec_stored), 2 decode_lz4 (dec_lz4), 4 decode_zero (dec_zero); generated: ...
+  param    ds_cache_dc = 0x1 (1)  default, ds_cache_enable
+  param    ds_cache_ic = 0x1 (1)  default, ds_cache_enable
   stack    core 16 + generated dispatch 0 (direct or tail calls) + deepest component 32 (ds_cache_handoff) + exception frame 32, rounded up to 8 = 80
 scratch    0x2001FFB0 .. 0x20020000   top of dtcm, 80 B: stack 80 B (no decoder work area)
-header     0x900409DC .. 0x90040A78   5 rows (1 verify-only)
-payload    0x90040A78 .. 0x90040AA6   .itcm_text -> 0x00000000 lz4 44 -> 46
-payload    0x90040AA8 .. 0x90040E55   .comp_table -> 0x24000000 lz4 8,192 -> 941
-payload    0x90040E58 .. 0x90041E58   .rand_table -> 0x30000000 stored 4,096 -> 4,096
+header     0x90040A7C .. 0x90040B18   5 rows (1 verify-only)
+payload    0x90040B18 .. 0x90040B46   .itcm_text -> 0x00000000 lz4 44 -> 46
+payload    0x90040B48 .. 0x90040EF5   .comp_table -> 0x24000000 lz4 8,192 -> 941
+payload    0x90040EF8 .. 0x90041EF8   .rand_table -> 0x30000000 stored 4,096 -> 4,096
 zero       0x24002000 .. 0x24003000   .zero_buf  4,096 B (stub zero-fills)
-end        0x90041E58   used 7,768 / 8,122,368   slack 8,114,600
-image      0x90040000 .. 0x90041E58   7,768 B  image_crc 0xCA1A4409  table_crc 0xC0FEB248  fill 0xFF 9 B
+end        0x90041EF8   used 7,928 / 8,122,368   slack 8,114,440
+image      0x90040000 .. 0x90041EF8   7,928 B  image_crc 0x7D95EE87  table_crc 0x90C423C5  fill 0xFF 9 B
 host       entry 0x900405B1 accepted; sp 0x20020000 accepted
 left to app .data  copy 0x9004056C -> 0x20000000  64 B   (VMA != LMA)
 left to app .bss   nobits 0x20000040 .. 0x20000140  256 B   not zeroed by the stub

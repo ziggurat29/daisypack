@@ -1,8 +1,10 @@
 # daisypack user guide
 
-This guide covers how to use the tool. The design and its reasons are in
-`self-loading-image.md`. The Daisy Seed specifics are in
-`src/stubs/daisy-seed/NOTES.md`.
+This guide covers how to use the tool. It comes with `daisypack.py` and the
+platform bundle, and needs nothing else. The design and its reasons, the
+Daisy Seed measurements, and how to write a stub or a profile for another
+board are documented in the daisypack source repository; you do not need
+them to use the tool.
 
 ## 1. What daisypack does
 
@@ -53,10 +55,11 @@ named as usual.
 ## 2. What you get
 
 - `daisypack.py`: one file, Python 3.11+, standard library only.
-- A platform bundle per board (section 5a): the profiles (one TOML per
-  supported board and host, bootloader or none) and one stub component
-  library (`daisy-seed.a`, as loose objects). The stub is linked from that
-  library when you pack, for each image.
+- A platform bundle per board (section 5a), for example `daisy-seed-1.dpb`:
+  the profiles (one TOML per supported board and host, bootloader or none)
+  and one stub component library (`daisy-seed.a`, as loose objects). The
+  stub is linked from that library when you pack, for each image.
+- This guide.
 
 ## 3. Deciding what runs from RAM: your linker script
 
@@ -98,8 +101,8 @@ file, given with `-c`. Its keys:
 - `[stub]`: `add`, `remove`, `needs`, `irq` and `[stub.params]`, as in
   section 5.
 
-Example, from the self-test app behind the stock bootloader (code runs in
-place in QSPI; the rest is loaded):
+Example, for an app behind the stock bootloader whose code runs in place in
+QSPI while its tables and buffers are loaded into RAM:
 
 ```
 profile = "daisy-seed-stock-bl"
@@ -148,9 +151,7 @@ zero = true              # NOBITS, opted into zero-fill
   the Daisy profiles) and lists the stub's `components`. The packer links
   only what the profile and the image need, and the decoders only for the
   methods the rows use. With a bundle (section 5a) the profile finds its
-  library in the bundle and nothing needs passing. In this repository the
-  library is built to `build/stubs/daisy-seed/daisy-seed.a` (see the stub
-  README), so pass `--stub-library` there, or build a bundle. The report lists
+  library in the bundle and nothing needs passing. The report lists
   every component, its version and size, and why it is in (named by the
   profile, added, required, needed for a symbol, the default of an
   alternatives group, or the decoder of a method the rows use), the hook order
@@ -164,7 +165,7 @@ zero = true              # NOBITS, opted into zero-fill
     `needs` (lists of tags such as `fpu`). The pack fails when a need is
     neither left by the launcher nor provided by a component of the stub. An
     app config may replace the profile's list with `[stub] needs = [...]`
-    (`needs = []` for an app that does not use the FPU). Design 13.6a.
+    (`needs = []` for an app that does not use the FPU).
   - Interrupt policy: `irq = "restore"` (the default) or `"quiesce"`, in the
     profile's `[handoff]` table or replacing it in the app config's `[stub]`.
     `restore` hands the app the launcher's PRIMASK and whatever interrupt
@@ -173,7 +174,7 @@ zero = true              # NOBITS, opted into zero-fill
     `irq_quiesce`, which stops SysTick and disables and clears every NVIC
     line; PRIMASK is still the launcher's. It needs a stub linked from a
     library, and it is an error to also remove `irq_quiesce`. The report has
-    an `irq` line. Design 13.6.
+    an `irq` line.
   - `--stub-param NAME=VALUE`: set a component parameter, if the component
     has any (for example `ds_cache_ic` and `ds_cache_dc` of `ds_cache_enable`;
     also `[stub.params]` in the profile or the app config; the command line
@@ -186,8 +187,8 @@ zero = true              # NOBITS, opted into zero-fill
     linker's size optimisations (generated dispatch, decoders only for the
     methods used, padding-aware layout), for comparison with an `ld` build.
   - `--emit-stub FILE`: also write the linked stub as its own stub ELF.
-- `--stub STUB.elf`: the override: use this prebuilt stub ELF (for example one
-  built with `ld` and the stub Makefile) instead of linking one. The path is
+- `--stub STUB.elf`: the override: use this prebuilt stub ELF (one built
+  outside daisypack, or written by `--emit-stub`) instead of linking one. The path is
   relative to the current directory and must exist, even for `--dry-run`.
   The report's `stub` line names the stub used. It is exclusive with
   `--stub-library`, and the options that shape a linked stub (`--stub-add` and
@@ -238,9 +239,9 @@ zero = true              # NOBITS, opted into zero-fill
   packed image (and, if its stub was linked from a library, the stub's
   record) it also says whether `unpack` is exact (provenance present) or best
   effort only.
-- `daisypack check-library LIB`: check a component library for clashes (for
-  stub authors; see `src/stubs/common/README.md`). `LIB` is an `.a`, a bundle
-  directory or a bundle file.
+- `daisypack check-library LIB`: check a component library for clashes
+  (mainly for stub authors). `LIB` is an `.a`, a bundle directory or a bundle
+  file.
 
 **Reading the layout report.** This is a trimmed `--dry-run` of an all-RAM app
 (the component lines and most of the hand-off lines are left out, marked
@@ -248,20 +249,20 @@ zero = true              # NOBITS, opted into zero-fill
 
 ```
 region     0x90040000 .. 0x907FF000   (profile daisy-seed-stock-bl)
-profile    daisy-seed-stock-bl from dist\daisy-seed-1.dpb (profiles/daisy-seed-stock-bl.toml) (bundle default; also fits: daisy-seed-no-bl)
+profile    daisy-seed-stock-bl from ...\daisy-seed-1.dpb (profiles/daisy-seed-stock-bl.toml) (bundle default; also fits: daisy-seed-no-bl)
 method     lz4 (profile daisy-seed-stock-bl)
 vector    0x90040000 .. 0x90040008   synthesised: sp 0x20020000 (scratch top), entry stub
-stub       0x90040008 .. 0x900403BC   daisy-seed.a (948 B, 'daisy-seed-stock-bl:93697b01', ABI 1; decodes lz4, xip)
+stub       0x90040008 .. 0x9004045C   daisy-seed.a (1,108 B, 'daisy-seed-stock-bl:1a48967f', ABI 1; decodes lz4, xip)
   cpu      library v7E-M, app v7E-M: ok
   ...
   needs    fpu: launcher
   irq      restore: PRIMASK as the launcher left it; interrupt sources untouched
   ...
 scratch    0x2001FFB0 .. 0x20020000   top of dtcm, 80 B: stack 80 B (no decoder work area)
-header     0x900403BC .. 0x900403F8   1 row
-payload    0x900403F8 .. 0x90041A58   .isr_vector .text .comp_table .rand_table .data -> 0x24000000 lz4 13,620 -> 5,728
-end        0x90041A58   used 6,744 / 8,122,368   slack 8,115,624
-image      0x90040000 .. 0x90041A58   6,744 B  image_crc 0xCB43AEFD  table_crc 0xDAA441DA  fill 0xFF 0 B
+header     0x9004045C .. 0x90040498   1 row
+payload    0x90040498 .. 0x90041AF8   .isr_vector .text .comp_table .rand_table .data -> 0x24000000 lz4 13,620 -> 5,728
+end        0x90041AF8   used 6,904 / 8,122,368   slack 8,115,464
+image      0x90040000 .. 0x90041AF8   6,904 B  image_crc 0x06290C5A  table_crc 0xD28F6560  fill 0xFF 0 B
 host       entry 0x90040009 accepted; sp 0x20020000 accepted
 left to app .data  copy 0x240034F4 -> 0x20000000  64 B   (VMA != LMA)
 left to app .bss   nobits 0x20000040 .. 0x20000140  256 B   not zeroed by the stub
@@ -361,7 +362,7 @@ the tool interface it needs, the CPU, the object count, the members CRC, the
 methods its decoders handle, the profiles and the default profile:
 
 ```
-bundle     dist\daisy-seed-1.dpb (zip)
+bundle     daisy-seed-1.dpb (zip)
 platform   daisy-seed
 version    1
 format     bundle_format 1, tool_interface 1
@@ -379,13 +380,14 @@ check      library OK
 decodes. A decoder for a method this tool cannot encode is listed as
 `method N (this tool cannot encode it)`; it is not an error.
 
-**Making one** (for stub authors). Build the library, then:
+**Making one** (for stub authors; most users only use the bundle they were
+given). From a built component library and a directory of profiles:
 
 ```
-daisypack bundle --stub-library build/stubs/daisy-seed/daisy-seed.a \
-    --profile-dir src/stubs/daisy-seed/profiles \
+daisypack bundle --stub-library path/to/daisy-seed.a \
+    --profile-dir path/to/profiles \
     --platform daisy-seed --version 1 --default-profile daisy-seed-stock-bl \
-    -o dist/daisy-seed-1.dpb
+    -o daisy-seed-1.dpb
 ```
 
 `--default-profile NAME` is the manifest's `default_profile`. It must name a
@@ -423,8 +425,11 @@ is skipped. The stub record in the output holds `cpu=` too.
 - **Packing for `daisy-seed-no-bl` and flashing it to internal flash erases
   the stock Daisy bootloader**, which lives there. Getting it back means
   reflashing the bootloader.
-- `tools/dfupack.py` (a development helper in this repository) writes a DfuSe
-  `.dfu` file from an ELF, one element per contiguous region.
+- With `dfu-util`, flash the `.bin` to the region base, as libDaisy's
+  `program-dfu` rule does. Under the stock bootloader (in its DFU mode):
+  `dfu-util -a 0 -s 0x90040000:leave -D app.bin -d ,0483:df11`. For
+  `daisy-seed-no-bl`, through the chip's own ROM DFU (BOOT held at reset):
+  `dfu-util -a 0 -s 0x08000000:leave -D app.bin -d ,0483:df11`.
 
 ## 7. Choosing a profile
 
@@ -441,7 +446,7 @@ is skipped. The stub record in the output holds `cpu=` too.
   the FPU, as the bootloader would have.
 - An all-RAM app (for example a libDaisy `BOOT_SRAM` build) fits both
   profiles. Packed with `daisy-seed-no-bl`, it runs from internal flash with
-  no bootloader (measured on hardware, `NOTES.md` section 7.4). Packed with
+  no bootloader (verified on hardware with a libDaisy USB audio app). Packed with
   `daisy-seed-stock-bl`, it runs behind the bootloader. This works because
   the code and data run from RAM; an app that also runs code or reads assets
   from QSPI needs a profile with QSPI, and the pack says so.
@@ -465,24 +470,50 @@ is skipped. The stub record in the output holds `cpu=` too.
 - Both Daisy profiles keep backup SRAM (libDaisy's `boot_info`) and the D3
   SRAM (debugger scratch) unavailable for rows. The stock-bl profile also
   marks internal flash unavailable (the bootloader occupies it).
-- To write a profile for another board or host, see `stub-authoring.md`.
+- **Caches during the load.** Both Daisy profiles turn the L1 I- and
+  D-caches on while the stub loads (component `ds_cache_enable`). From
+  QSPI this cuts an LZ4 load of a 146 KB app from about 1 s to 14 ms, and
+  makes deflate practical. Before the jump, the stub cleans the D-cache,
+  invalidates the I-cache and leaves the caches as the launcher had them
+  (off, under both profiles), so your startup code sees the usual state. It
+  costs about 160 B of stub. To leave it out, `[stub] remove =
+  ["ds_cache_enable"]` (or `--stub-remove ds_cache_enable`); to keep only
+  one cache, set `ds_cache_ic` or `ds_cache_dc` to 0 in `[stub.params]`.
+- Writing a profile or a stub for another board or host is not covered here;
+  see the daisypack source repository.
 
 ## 8. Notes for libDaisy apps
 
-The details are in `src/stubs/daisy-seed/NOTES.md`, section 7. In short:
+These are not checked by the tool. They matter most for layouts that mix
+code running in place in QSPI with code loaded into RAM.
 
-- When the app's vector table is not in QSPI, libDaisy initialises QSPI again
-  in `DaisySeed::Init()`. Nothing may run or read in place from QSPI while
-  that happens.
-- Writing QSPI (settings, banks) leaves memory-mapped mode. The write path,
-  and any interrupt handler that can run meanwhile, must be in RAM. Declare
-  the written range in `[reserve]`.
-- `ResetToBootloader` is what the `daisy-seed-stock-bl` failure hook does:
-  it sets `boot_info.status` and resets, so the bootloader stays in DFU.
-- libDaisy reads `boot_info.version` to decide whether a bootloader ran
-  before it. `daisy-seed-no-bl` writes it, so libDaisy sets up the clocks
-  and peripherals itself.
-- These are not checked by the tool.
+- **libDaisy initialises QSPI again when the vector table is not in QSPI.**
+  `DaisySeed::Init()` calls `qspi.Init()` unless `SCB->VTOR` is in QSPI.
+  After the stub hands off to a vector table in RAM, QSPI is reconfigured
+  during `DaisySeed::Init()`, and while that runs nothing may execute or
+  read in place from QSPI: not `DaisySeed::Init()` itself, and not any
+  interrupt handler. The alternative is to keep the app's vector table in
+  QSPI, so that the reinit is skipped.
+- **Writing QSPI leaves memory-mapped mode.** Erases and programs (settings,
+  banks) switch QSPI to indirect mode. During that time no code may run in
+  place from QSPI and no asset may be read from it. The write path, and
+  every interrupt handler that may run during it, must be in RAM, or
+  interrupts must be masked. Getting this wrong is a hard fault that shows up
+  only when saving. If the QSPI window is cacheable, invalidate the D-cache
+  over the written range before reading it back through the mapping.
+  Declare the written range in the app config's `[reserve]`.
+- **Recovery.** The `daisy-seed-stock-bl` failure hook does what libDaisy's
+  `ResetToBootloader(DAISY_INFINITE_TIMEOUT)` does: it sets
+  `boot_info.status` and resets, so the bootloader stays in DFU.
+- **`boot_info` under `daisy-seed-no-bl`.** libDaisy reads
+  `boot_info.version` (in backup SRAM) to decide whether a bootloader ran
+  before it, whenever the app does not run from internal flash. With no
+  bootloader nothing would write it, and libDaisy would then keep the 64 MHz
+  reset clocks and skip the LED and SDRAM setup. So the `daisy-seed-no-bl`
+  stub writes `boot_info` as the bootloader would (version `v6_1`, status
+  `INVALID`), and libDaisy sets up the clocks and peripherals itself. A
+  `ResetToBootloader(...)` call in that profile just resets into the stub,
+  which is harmless.
 
 ## 9. Errors and what they mean
 

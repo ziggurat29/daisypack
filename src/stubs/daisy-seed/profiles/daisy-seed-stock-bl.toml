@@ -13,8 +13,12 @@ vectors = "g_pfnVectors"              # default app-vectors symbol
 # The stub's components. Only what this host needs is named: head and core
 # are always in; helpers and the defaults of alternatives groups are pulled
 # in by symbol; the decoders follow the methods the rows use. The report
-# says why each component is in.
-components = ["ds_d2sram_clock", "ds_fail_dfu", "ds_cache_handoff"]
+# says why each component is in. ds_cache_enable turns the I+D caches on for
+# the load (983 ms to 14 ms for an LZ4 load from QSPI; NOTES.md section 8) and
+# fills ds_launcher_ccr, so the hand-off restores the CCR the launcher left.
+# An app opts out with [stub] remove, or ds_cache_ic / ds_cache_dc = 0.
+components = ["ds_d2sram_clock", "ds_fail_dfu", "ds_cache_enable",
+              "ds_cache_handoff"]
 
 # Hand-off state, as short tags (design 13.6a). The packer checks that each
 # tag in `needs` is left by the launcher or set by a component of the stub.

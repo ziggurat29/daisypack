@@ -22,9 +22,10 @@ Commands:
   bundle         make a platform bundle (a *.dpb: a zip of objects, profiles
                  and a manifest) from a component library and its profiles.
 
-Stdlib only. See docs/self-loading-image.md for the design (sections 3-5
-for the format and layout, 13 for stub components and the linker, 13.7a
-for provenance and unpack) and docs/user-guide.md for use.
+Stdlib only. For use, see user-guide.md, which ships with this script. The
+design is docs/self-loading-image.md in the source repository (sections 3-5
+for the format and layout, 13 for stub components and the linker, 13.7a for
+provenance and unpack).
 """
 
 import argparse

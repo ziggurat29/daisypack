@@ -632,10 +632,16 @@ def test_pack_report_and_record(tmp_path):
     assert "linked   daisy-seed.a: dispatch=generated decoders=used layout=packed" in rep
     assert "ds_boot_info" in rep and "profile" in rep
     assert "needed by ds_fail_blink for ds_bkp_enable" in rep
-    assert "default for ds_launcher_ccr" in rep
+    # the profile's ds_cache_enable fills ds_launcher_ccr, so the default
+    # (ds_ccr_now) is not pulled in
+    assert re.search(r"comp     ds_cache_enable +v\d+ +\d+ B  profile", rep)
+    assert "ds_ccr_now" not in rep
     assert "comp     dispatch" not in rep      # never pulled in
     assert "comp     (generated)" in rep
-    assert "param    " not in rep            # ds_fail_blink's LED is constant now
+    # the only parameters are ds_cache_enable's (ds_fail_blink's LED is constant)
+    params = [ln for ln in rep.splitlines() if ln.lstrip().startswith("param    ")]
+    assert params == ["  param    ds_cache_dc = 0x1 (1)  default, ds_cache_enable",
+                      "  param    ds_cache_ic = 0x1 (1)  default, ds_cache_enable"]
     assert "handoff  boot_info (ds_boot_info 00500), fpu_enable (ds_fpu_enable 00510)" \
         ", caches_handoff (ds_cache_handoff 99999)" in rep
     assert "stack    core 16" in rep
@@ -654,6 +660,16 @@ def test_pack_report_and_record(tmp_path):
     rec = dp.stub_record(dp.read_elf(out))
     assert rec.startswith("daisypack-stub-record=1\n")
     assert "leaves.dec_" not in rec
+
+
+def test_pack_cache_enable_opt_out(tmp_path):
+    # an app that removes the profile's ds_cache_enable gets ds_ccr_now back
+    # for ds_launcher_ccr, and no parameters
+    r, _ = pack(tmp_path, "mixed", "no-bl", "--stub-remove", "ds_cache_enable")
+    rep = r.stdout
+    assert "comp     ds_cache_enable" not in rep
+    assert "comp     ds_ccr_now" in rep
+    assert "param    " not in rep
 
 
 def test_pack_param_in_report_and_record(tmp_path):
@@ -892,7 +908,9 @@ def test_profiles_require_sdram_and_variants_have_it():
 
 
 def test_pack_param_errors(tmp_path):
-    r, _ = pack(tmp_path, "mixed", "stock-bl", "--stub-param", "ds_cache_ic=0", ok=False)
+    # the profile has ds_cache_enable; remove it to orphan its parameter
+    r, _ = pack(tmp_path, "mixed", "stock-bl", "--stub-remove", "ds_cache_enable",
+                "--stub-param", "ds_cache_ic=0", ok=False)
     assert r.returncode == 1 and "belongs to ds_cache_enable, which is not in" in r.stderr
     r, _ = pack(tmp_path, "mixed", "stock-bl", "--stub-param", "nope=3", ok=False)
     assert r.returncode == 1 and "unknown stub parameter nope" in r.stderr

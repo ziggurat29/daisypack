@@ -6,8 +6,9 @@
 extends = "daisy-seed-stock-bl"
 description = "Daisy Seed, no bootloader, image in internal flash"
 # the stub library is inherited; the component list replaces the parent's
+# (ds_cache_enable as there: I+D caches on for the load, CCR restored after)
 components = ["ds_d2sram_clock", "ds_boot_info", "ds_fpu_enable",
-              "ds_fail_blink", "ds_cache_handoff"]
+              "ds_fail_blink", "ds_cache_enable", "ds_cache_handoff"]
 
 # Nothing ran before the stub: the processor is in its reset state, so the
 # launcher leaves nothing set. `needs` is inherited (the FPU), and the
